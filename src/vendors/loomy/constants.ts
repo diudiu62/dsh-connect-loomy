@@ -18,6 +18,16 @@ import z from '@deepseek-ai/schemastery'
 import type { CreditField } from '../../shared/views.js'
 import type { ConfigGroupDeclaration } from '../../vendor-sdk/contracts.js'
 import { DEFAULT_CATALOG_TTL_MS, DEFAULT_CREDITS_TTL_MS, DEFAULT_SESSION_TTL_MS } from '../../shared/views.js'
+import {
+  DEFAULT_AUTH_RECHECK_MS,
+  DEFAULT_POINTS_COOLDOWN_MS,
+  DEFAULT_POOL_COOLDOWN_MS,
+} from '../../core/pool.js'
+import {
+  CREDITS_FAILURE_TTL_MS,
+  DEFAULT_CREDITS_ACCOUNT_CONCURRENCY,
+  DEFAULT_CREDITS_ACCOUNT_SPACING_MS,
+} from '../../core/credits.js'
 
 /** 供应商 id；同时是 pi-ai 的 provider id 与模型身份的一部分。**永不改**。 */
 export const PROVIDER_ID = 'loomy'
@@ -67,6 +77,22 @@ export {
   DEFAULT_CATALOG_TTL_MS,
   DEFAULT_CREDITS_TTL_MS,
 }
+
+/**
+ * 池与积分读取的默认值。
+ *
+ * 复用 core 的常量而不是在这里再写一遍数字：两份数字一定会漂移，而漂移的后果是
+ * "配置里的默认值"和"没配置时的实际行为"对不上——用户改了又改也复现不出来。
+ */
+export {
+  DEFAULT_POOL_COOLDOWN_MS,
+  DEFAULT_POINTS_COOLDOWN_MS,
+  DEFAULT_AUTH_RECHECK_MS,
+  CREDITS_FAILURE_TTL_MS,
+}
+/** 逐账号余额读取的缺省节流（core 常量，配置项只覆盖它）。 */
+export const DEFAULT_CREDITS_CONCURRENCY = DEFAULT_CREDITS_ACCOUNT_CONCURRENCY
+export const DEFAULT_CREDITS_SPACING_MS = DEFAULT_CREDITS_ACCOUNT_SPACING_MS
 
 /**
  * 积分展示的三个桶。
@@ -128,6 +154,30 @@ export const LOOMY_CONFIG_SCHEMA = z.object({
     .step(1)
     .default(DEFAULT_CREDITS_PAGE_SIZE)
     .description('积分流水条数（1-100）'),
+  cooldownMs: z
+    .natural()
+    .default(DEFAULT_POOL_COOLDOWN_MS)
+    .description('失败后暂停该账号的基础窗口（毫秒）'),
+  pointsCooldownMs: z
+    .natural()
+    .default(DEFAULT_POINTS_COOLDOWN_MS)
+    .description('积分不足时暂停该账号的时长（毫秒）'),
+  authRecheckMs: z
+    .natural()
+    .default(DEFAULT_AUTH_RECHECK_MS)
+    .description('登录失效后首次自动复核的等待（毫秒；连续失败按 2 倍升到 6 小时封顶）'),
+  creditsFailureTtlMs: z
+    .natural()
+    .default(CREDITS_FAILURE_TTL_MS)
+    .description('积分读取失败后的重试间隔（毫秒）'),
+  creditsConcurrency: z
+    .natural()
+    .default(DEFAULT_CREDITS_CONCURRENCY)
+    .description('逐账号读余额的并发数（1-8）'),
+  creditsSpacingMs: z
+    .natural()
+    .default(DEFAULT_CREDITS_SPACING_MS)
+    .description('逐账号读余额的请求间隔（毫秒）'),
   visionModelIds: z
     .array(z.string())
     .default([])
@@ -147,7 +197,8 @@ export const LOOMY_CONFIG_SCHEMA = z.object({
 export const LOOMY_CONFIG_GROUPS: ConfigGroupDeclaration[] = [
   { id: 'connection', labelKey: 'config.group.connection', keys: ['enabled', 'baseURL', 'loomyVersion'] },
   { id: 'cache', labelKey: 'config.group.cache', keys: ['sessionTtlMs', 'precheckTtlMs', 'catalogTtlMs', 'creditsTtlMs'] },
-  { id: 'credits', labelKey: 'config.group.credits', keys: ['creditsPageSize'] },
+  { id: 'credits', labelKey: 'config.group.credits', keys: ['creditsPageSize', 'creditsFailureTtlMs', 'creditsConcurrency', 'creditsSpacingMs'] },
+  { id: 'limits', labelKey: 'config.group.limits', keys: ['cooldownMs', 'pointsCooldownMs', 'authRecheckMs'] },
   { id: 'models', labelKey: 'config.group.models', keys: ['visionModelIds', 'textOnlyModelIds'] },
 ]
 
@@ -161,6 +212,12 @@ export const LOOMY_CONFIG_DEFAULTS: Record<string, unknown> = {
   catalogTtlMs: DEFAULT_CATALOG_TTL_MS,
   creditsTtlMs: DEFAULT_CREDITS_TTL_MS,
   creditsPageSize: DEFAULT_CREDITS_PAGE_SIZE,
+  cooldownMs: DEFAULT_POOL_COOLDOWN_MS,
+  pointsCooldownMs: DEFAULT_POINTS_COOLDOWN_MS,
+  authRecheckMs: DEFAULT_AUTH_RECHECK_MS,
+  creditsFailureTtlMs: CREDITS_FAILURE_TTL_MS,
+  creditsConcurrency: DEFAULT_CREDITS_CONCURRENCY,
+  creditsSpacingMs: DEFAULT_CREDITS_SPACING_MS,
   visionModelIds: [],
   textOnlyModelIds: [],
 }

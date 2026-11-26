@@ -22,6 +22,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { AccountBenchVerdict, AccountDriver, AccountInput, DocumentStore, StoredAccount } from '../vendor-sdk/contracts.js'
 import { isRecord } from '../shared/text.js'
 import {
+  DEFAULT_AUTH_RECHECK_MS,
   DEFAULT_POOL_COOLDOWN_MS,
   RATE_LIMIT_CODE,
   authRecheckCooldownMs,
@@ -147,8 +148,18 @@ export interface AccountsStoreOptions {
    * 这比序号有用得多，而且不需要重写用户数据。
    */
   describeMaterial?: (material: string) => { userId?: string; phone?: string } | undefined
-  /** 池的基础冷却窗口（限流阶梯从它起步）；缺省用 `DEFAULT_POOL_COOLDOWN_MS`。 */
+  /**
+   * 池的窗口（三者都由供应商从配置里给，缺省用 core 常量）。
+   *
+   * 为什么账号库也要知道：窗口是**在失败那一刻算好并落盘**的（`unavailableUntil`）。
+   * 如果只有池读配置、账号库仍用常量，用户改了配置之后新写的记录还是旧窗口——
+   * 配置页看起来生效了，实际要等下一次失败才“生效”，而且写进去的仍是旧值。
+   */
   cooldownMs?: () => number
+  /** 额度用光的窗口（配置项 `pointsCooldownMs`）。 */
+  pointsCooldownMs?: () => number
+  /** 401 首次复核的基准窗口（配置项 `authRecheckMs`）。 */
+  authRecheckMs?: () => number
   now?: () => number
 }
 
@@ -185,6 +196,11 @@ export function createAccountsStore(options: AccountsStoreOptions): AccountsStor
     const value = options.cooldownMs?.()
     return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : rateLimitCooldownMs(1)
   }
+  /** 配置值优先；非法/非正值退回共享默认（0 会让池变成"每次失败都立刻重试"）。 */
+  const configured = (value: number | undefined, fallback: number): number =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback
+  const pointsWindow = (): number => configured(options.pointsCooldownMs?.(), pointsCooldownMs())
+  const authWindow = (): number => configured(options.authRecheckMs?.(), DEFAULT_AUTH_RECHECK_MS)
   let cache: AccountsDocument | undefined
   let cacheAt = 0
   /** Serialise read-modify-write so two writes cannot drop an account. */
@@ -483,7 +499,7 @@ export function createAccountsStore(options: AccountsStoreOptions): AccountsStor
            */
           const streak = (stillBenched && previousKind === 'auth' ? (match.unavailableStreak ?? 1) : 0) + 1
           match.unavailableStreak = streak
-          windowMs = authRecheckCooldownMs(streak)
+          windowMs = authRecheckCooldownMs(streak, authWindow())
           match.unavailableUntil = at + windowMs
           recoverAt = at + windowMs
         } else if (classifyUnavailable(code, message) === 'points') {
@@ -495,7 +511,7 @@ export function createAccountsStore(options: AccountsStoreOptions): AccountsStor
            * 又大于 0 时 markHealthy"（见 `core/credits.ts#applyCreditRead`）。
            */
           delete match.unavailableStreak
-          windowMs = pointsCooldownMs()
+          windowMs = pointsWindow()
           match.unavailableUntil = at + windowMs
           recoverAt = at + windowMs
         } else {

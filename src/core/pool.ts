@@ -285,14 +285,27 @@ export interface DesktopBench {
   status(id: string): DesktopBenchStatus
 }
 
-export function createDesktopBench(
-  options: { now?: () => number; cooldownMs?: () => number } = {},
-): DesktopBench {
+export interface DesktopBenchOptions {
+  now?: () => number
+  /** 普通失败/限流的基础窗口（配置项 `cooldownMs`）。 */
+  cooldownMs?: () => number
+  /** 额度用光的窗口（配置项 `pointsCooldownMs`）。 */
+  pointsCooldownMs?: () => number
+  /** 401 首次复核的基准窗口（配置项 `authRecheckMs`）。 */
+  authRecheckMs?: () => number
+}
+
+export function createDesktopBench(options: DesktopBenchOptions = {}): DesktopBench {
   const now = options.now ?? (() => Date.now())
   const base = (): number => {
     const value = options.cooldownMs?.()
     return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : DEFAULT_POOL_COOLDOWN_MS
   }
+  /** 配置值优先；非法/非正值退回共享默认（0 会让池变成"每次失败都立刻重试"）。 */
+  const configured = (value: number | undefined, fallback: number): number =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback
+  const pointsWindow = (): number => configured(options.pointsCooldownMs?.(), pointsCooldownMs())
+  const authWindow = (): number => configured(options.authRecheckMs?.(), DEFAULT_AUTH_RECHECK_MS)
   const entries = new Map<
     string,
     { at: number; until?: number; streak?: number; code: string; kind: UnavailableKind }
@@ -318,9 +331,9 @@ export function createDesktopBench(
       const streak = stepped ? (stillBenched && sameKind ? (previous?.streak ?? 1) : 0) + 1 : 0
       const window =
         kind === 'points'
-          ? pointsCooldownMs()
+          ? pointsWindow()
           : kind === 'auth'
-            ? authRecheckCooldownMs(streak)
+            ? authRecheckCooldownMs(streak, authWindow())
             : streak === 0
               ? base()
               : rateLimitCooldownMs(streak, base())
@@ -403,7 +416,12 @@ export interface PoolEntryView {
 
 export interface PoolOptions {
   accounts: AccountDriver
+  /** 普通失败/限流的基础窗口（配置项 `cooldownMs`）。 */
   cooldownMs?: () => number
+  /** 额度用光的窗口（配置项 `pointsCooldownMs`）。 */
+  pointsCooldownMs?: () => number
+  /** 401 首次复核的基准窗口（配置项 `authRecheckMs`）。 */
+  authRecheckMs?: () => number
   now?: () => number
   /** Injectable for deterministic tests. */
   random?: () => number
@@ -418,6 +436,11 @@ export function createAccountPool(options: PoolOptions): AccountPool {
     const value = options.cooldownMs?.()
     return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : DEFAULT_POOL_COOLDOWN_MS
   }
+  /** 配置值优先；非法/非正值退回共享默认（0 会让池变成"每次失败都立刻重试"）。 */
+  const configured = (value: number | undefined, fallback: number): number =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback
+  const pointsWindow = (): number => configured(options.pointsCooldownMs?.(), pointsCooldownMs())
+  const authWindow = (): number => configured(options.authRecheckMs?.(), DEFAULT_AUTH_RECHECK_MS)
   /** 上次失败是 auth 类（登录态/密钥）。文案据此分叉，不再等于"永不回来"。 */
   const isAuthFailure = (account: StoredAccount): boolean =>
     account.unavailableAt !== undefined &&
@@ -454,9 +477,9 @@ export function createAccountPool(options: PoolOptions): AccountPool {
     const kind = classifyUnavailable(account.unavailableCode, account.unavailableMessage)
     const window =
       kind === 'points'
-        ? pointsCooldownMs()
+        ? pointsWindow()
         : kind === 'auth'
-          ? authRecheckCooldownMs(1) // 旧记录没有解禁时刻，按第一级（30 分钟）推
+          ? authRecheckCooldownMs(1, authWindow()) // 旧记录没有解禁时刻，按第一级推
           : account.unavailableCode === RATE_LIMIT_CODE
             ? rateLimitCooldownMs(1, base)
             : base

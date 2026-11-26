@@ -154,6 +154,7 @@ export const ACME_DESCRIPTOR: VendorDescriptor = {
 | 空流 / 不透明 4xx 的额度探测 | `ChatDriver#explainAmbiguousFailure`（core 在 `core/provider.ts#isOpaqueFailure` 为真时调用，context 带 `accountId`） |
 | 零余额暂停 / 余额回来解除（`onRead` 里必须接这条） | `core/credits.ts#applyZeroPoints` |
 | 池挑选 + 冷却 + 失败分类 | `core/pool.ts#createAccountPool` |
+| 池窗口可配置（`cooldownMs` / `pointsCooldownMs` / `authRecheckMs`） | `createAccountPool({ ... })` 与 `createDesktopBench({ ... })` |
 | 候选文件读取 + TTL + 过期判定 + 诊断报告 | `core/credential.ts#createCredentialDriver` |
 | 轮换开关 / 当前账号偏好 | `core/preferences.ts#createVendorPreferences` |
 | state 文档的解析/序列化 | `core/state.ts#vendorStateStore` |

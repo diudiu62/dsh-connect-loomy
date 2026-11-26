@@ -222,6 +222,7 @@ export function createVendorRegistry(options: RegistryOptions): VendorRegistry {
       descriptor,
       runtime,
       ...(pool === undefined ? {} : { pool }),
+      ...(runtime.creditsThrottle === undefined ? {} : { creditsThrottle: runtime.creditsThrottle }),
       providerState: () => ({ ...providerState, models: adapterModelCount() }),
     })
     const chat = createChatRuntime({

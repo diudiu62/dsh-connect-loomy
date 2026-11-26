@@ -68,6 +68,8 @@ export function ComposerDrawer({
   const [creditsError, setCreditsError] = useState<string | null>(null)
   const [pool, setPool] = useState<PoolStateView | null>(null)
   const [busy, setBusy] = useState(false)
+  /** 「刷新」也会重读每一行的额度（`useAccountCredits` 用它当票据）。 */
+  const [creditsTick, setCreditsTick] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const alive = useRef(true)
   const closeRef = useRef<HTMLButtonElement>(null)
@@ -79,6 +81,8 @@ export function ComposerDrawer({
     async (options: { force?: boolean } = {}): Promise<void> => {
       setBusy(true)
       setError(null)
+      // 逐账号额度也要跟着刷新：否则 ↻ 只改了总额，每一行还是上一次的数字。
+      if (options.force === true) setCreditsTick((tick) => tick + 1)
       try {
         const [accountsResult, creditsResult, poolResult] = await Promise.all([
           requestVendor<AccountsView>({ vendorId: vendor.id, suffix: 'accounts' }),
@@ -236,6 +240,7 @@ export function ComposerDrawer({
     vendorId: vendor.id,
     accountIds: rows.map((row) => row.id),
     enabled: vendor.capabilities.credits.kind !== 'none',
+    refreshToken: creditsTick,
   })
   /*
    * 合计也用**已经到货的**逐行结果自己累加，而不是等宿主一次性算完。

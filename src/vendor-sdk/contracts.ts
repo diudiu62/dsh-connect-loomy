@@ -457,6 +457,14 @@ export interface VendorRuntime {
    */
   concurrency?(): number
   /**
+   * 逐账号余额读取的节流（`credits?accounts=1` 时对每个账号各打一次上游）。
+   *
+   * 和 {@link concurrency} 一样，这是**上游风控参数**而不是性能参数：网关把
+   * "同一批账号在几秒内被逐个问一遍"看成异常调用。供应商从自己的配置里返回它，
+   * 缺省由 core 用 2 路 / 120ms。
+   */
+  creditsThrottle?(): { concurrency?: number; spacingMs?: number }
+  /**
    * 可选：对上游做一次**活体探针**（会真的发请求，`/models`、余额、身份）。
    *
    * 与 `credentials.read()` 的结构化报告互补：结构化报告回答"本地哪里有问题"，
@@ -508,12 +516,15 @@ export interface VendorSurface {
   }>
   credits(options?: { force?: boolean; withAccounts?: boolean }): Promise<CreditsReadout>
   /**
-   * 一个账号的额度读readout——懒加载用的单条入口。
+   * 一个账号的额度 readout——懒加载用的单条入口。
    *
    * 批量读取要等所有账号读完（90 个账号约 5 秒），界面就只能空着；有了这条，
    * 前端先把账号行画出来，数字随到随填。缓存仍在 per-account memo 上。
+   *
+   * `force` 是用户点的「刷新」：绕过 memo 与失败负缓存，并且**穿透** 401 复核
+   * 窗口（窗口内的账号本来不去问上游，但那正是用户想主动验证的对象）。
    */
-  accountCredits(accountId: string): Promise<CreditsReadout>
+  accountCredits(accountId: string, options?: { force?: boolean }): Promise<CreditsReadout>
   catalogView(options?: { force?: boolean }): Promise<{ models: AccountlessCatalogRow[]; refreshedAt: number | null; selection: string[] | null }>
   saveSelection(ids: readonly string[]): Promise<string[]>
   accounts(): Promise<AccountsView>

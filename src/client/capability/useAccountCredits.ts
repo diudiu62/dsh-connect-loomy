@@ -12,7 +12,7 @@
  * @module dsh-connect-desktop/client/capability/useAccountCredits
  */
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { CreditsView } from '../../shared/views.js'
 import { requestVendor } from '../transport.js'
 
@@ -42,12 +42,32 @@ export function useAccountCredits(options: {
   vendorId: string
   accountIds: readonly string[]
   enabled: boolean
+  /**
+   * 用户每按一次「刷新」递增一次。
+   *
+   * 以前这个 hook 只在账号集合变化时重跑，于是"抽屉/账号页有刷新按钮"这件事只对
+   * **总额**成立：逐行数字会一直是上一次缓存里的值，看起来像按钮没用。递增的票据
+   * 让每一行都重新读一次，并且带 `force=1` 绕过宿主的 60 秒缓存与失败负缓存。
+   */
+  refreshToken?: number
 }): AccountCreditsState {
   const [entries, setEntries] = useState<Record<string, AccountCreditEntry>>({})
   const idsKey = options.accountIds.join('\u0000')
+  const refreshToken = options.refreshToken ?? 0
+  /*
+   * 一张票据只消费一次。
+   *
+   * 用"tick > 0 就一直带 force"会把逐账号缓存**永久**废掉：刷新一次之后，
+   * 换页签、增删账号、重新打开抽屉都变成每次都打上游。这里用 ref 记住"这张票
+   * 已经用过了"，因账号集合变化而重跑的 effect 就不会再带 force。
+   */
+  const forcedToken = useRef(0)
 
   useEffect(() => {
     if (!options.enabled || options.accountIds.length === 0) return undefined
+    const force = refreshToken > 0 && forcedToken.current !== refreshToken
+    forcedToken.current = refreshToken
+    const forceQuery = force ? '&force=1' : ''
     const controller = new AbortController()
     const queue = [...options.accountIds]
     let alive = true
@@ -65,7 +85,7 @@ export function useAccountCredits(options: {
         const result = await requestVendor<CreditsView>({
           vendorId: options.vendorId,
           suffix: 'credits/account',
-          query: `id=${encodeURIComponent(id)}`,
+          query: `id=${encodeURIComponent(id)}${forceQuery}`,
           signal: controller.signal,
         })
         if (!alive || controller.signal.aborted) return
@@ -81,7 +101,7 @@ export function useAccountCredits(options: {
     }
     // `idsKey` 覆盖 `accountIds` 的内容；`options` 整体作为依赖会每帧重启。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [options.vendorId, idsKey, options.enabled])
+  }, [options.vendorId, idsKey, options.enabled, refreshToken])
 
   const pending = options.accountIds.filter((id) => entries[id] === undefined).length
   return { entries, pending }

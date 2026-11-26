@@ -196,6 +196,10 @@ export function createLoomyModule(options: LoomyModuleOptions = {}): VendorModul
          */
         routeMode: 'single',
         displayName: DISPLAY_NAME,
+        // 窗口在失败那一刻写进账号文件，所以账号库也必须读同一份配置（见 core/accounts.ts）。
+        cooldownMs: () => setting<number>('cooldownMs'),
+        pointsCooldownMs: () => setting<number>('pointsCooldownMs'),
+        authRecheckMs: () => setting<number>('authRecheckMs'),
         // 桌面端的登录态是"第 0 个候选账号"：它可以在池里参与轮换，但不写进
         // accounts.json —— 插件只读它，永不写回客户端文件。
         desktop: async () => {
@@ -210,8 +214,16 @@ export function createLoomyModule(options: LoomyModuleOptions = {}): VendorModul
         },
       })
 
+      /*
+       * 三个窗口都从配置读：用户可以在设置卡片里把"401 复核"改短（接得多、
+       * 常被误判）或把"额度暂停"改长（充值不方便）。非法值由 core 退回默认，
+       * 误配置不会把池变成永久禁用。
+       */
       const pool: AccountPool = createAccountPool({
         accounts: store as AccountDriver,
+        cooldownMs: () => setting<number>('cooldownMs'),
+        pointsCooldownMs: () => setting<number>('pointsCooldownMs'),
+        authRecheckMs: () => setting<number>('authRecheckMs'),
         ...(options.random === undefined ? {} : { random: options.random }),
       })
 
@@ -223,7 +235,11 @@ export function createLoomyModule(options: LoomyModuleOptions = {}): VendorModul
        * 失效的桌面令牌会被每次调用反复重试——用户看到的是"轮换又选到桌面端"。
        * 与小浣熊同一份实现，同一套阶梯。
        */
-      const desktopBench = createDesktopBench()
+      const desktopBench = createDesktopBench({
+        cooldownMs: () => setting<number>('cooldownMs'),
+        pointsCooldownMs: () => setting<number>('pointsCooldownMs'),
+        authRecheckMs: () => setting<number>('authRecheckMs'),
+      })
 
       const accounts: AccountDriver = {
         list: (listOptions = {}) => store.list(listOptions),
@@ -326,7 +342,8 @@ export function createLoomyModule(options: LoomyModuleOptions = {}): VendorModul
          * 读余额是唯一能知道"这个账号已经没钱了"的时刻（零余额不是错误，是关于
          * 账号的事实）。规则与另一家共用：见 `core/credits.ts#applyCreditRead`。
          */
-        onRead: (view, account) => applyCreditRead(view, account, store),
+        onRead: (view, account) => applyCreditRead(view, account, accounts),
+        failureTtlMs: () => setting<number>('creditsFailureTtlMs'),
       })
 
       // ── 登录（插件自带短信登录） ────────────────────────────────────────
@@ -601,6 +618,15 @@ export function createLoomyModule(options: LoomyModuleOptions = {}): VendorModul
         credits,
         login,
         chat,
+
+        /*
+         * 逐账号读余额的节流交给 core：那是「一批账号被打一遍」的形态，属于上游
+         * 风控参数，用户可以在设置卡片的「积分」组里按自己的账号数量调整。
+         */
+        creditsThrottle: () => ({
+          concurrency: setting<number>('creditsConcurrency'),
+          spacingMs: setting<number>('creditsSpacingMs'),
+        }),
 
         probeEndpoints,
         lastPick: () => lastPick,

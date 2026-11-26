@@ -96,6 +96,16 @@ export interface CreditsStore extends CreditsDriver {
 export const CREDITS_FAILURE_TTL_MS = 60_000
 
 /**
+ * 逐账号余额读取的缺省节流：2 路并发、每账号间隔 120ms。
+ *
+ * 这两个数字是**上游风控参数**，不是性能参数：同一批账号背靠背请求正是网关眼里
+ * "异常调用"的形态（`docs/raccoon-upstream.md` §7.1、§10）。官方客户端本地中继
+ * 就是 2 路。供应商可以从配置里覆盖它们，缺省值只有这一份。
+ */
+export const DEFAULT_CREDITS_ACCOUNT_CONCURRENCY = 2
+export const DEFAULT_CREDITS_ACCOUNT_SPACING_MS = 120
+
+/**
  * 这次失败像不像"别马上再来"（限流/风控/额度），而不是一次偶发抖动？
  *
  * 用于两处止血：负缓存（不再为该 key 打上游）与"整轮跳过"（总额都被限流时，

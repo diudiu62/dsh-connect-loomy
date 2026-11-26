@@ -16,6 +16,8 @@ import {
   DEFAULT_POOL_COOLDOWN_MS,
   DEFAULT_POINTS_COOLDOWN_MS,
   DEFAULT_AUTH_RECHECK_MS,
+  describeVendorConfig,
+  createLoomyModule,
   AUTH_RECHECK_MAX_MS,
   authRecheckCooldownMs,
   ZERO_POINTS_MESSAGE,
@@ -449,4 +451,67 @@ test('额度暂停真的把账号挡在轮换之外，窗口过后自动回池',
   const pick = await after.pick()
   assert.equal(pick.kind, 'ok', '窗口结束就回池，用户充值后也不用重启')
   assert.equal(pick.account.id, 'p')
+})
+
+/**
+ * 窗口可以按配置覆盖：用户能按自己的账号数量/网关严格程度调 401 复核与额度暂停；
+ * 误配置（NaN、负数）必须退回共享默认，而不是把窗口变成 0 或永久。
+ */
+test('the pool windows are configurable and fall back on bad values', async () => {
+  const t0 = 1_700_000_000_000
+  const row = (code, message) => [
+    { id: 'a', route: 'acme', material: 'x', origin: 'plugin', unavailableAt: t0, unavailableCode: code, unavailableMessage: message },
+  ]
+  const accounts = (rows) => ({
+    list: async () => rows,
+    routeOf: (account) => account.route,
+    markUnavailable: async () => {},
+    markHealthy: async () => {},
+  })
+
+  // 额度暂停被改成 60 秒：5 分钟时早已到期，可以复核。
+  const shortPoints = createAccountPool({
+    accounts: accounts(row(NO_POINTS_CODE, ZERO_POINTS_MESSAGE)),
+    now: () => t0 + 5 * 60_000,
+    pointsCooldownMs: () => 60_000,
+    random: () => 0,
+  })
+  assert.equal((await shortPoints.pick()).kind, 'ok')
+
+  // 非法值（NaN）退回默认 30 分钟：同一个时刻仍在窗口内。
+  const badPoints = createAccountPool({
+    accounts: accounts(row(NO_POINTS_CODE, ZERO_POINTS_MESSAGE)),
+    now: () => t0 + 5 * 60_000,
+    pointsCooldownMs: () => Number.NaN,
+    random: () => 0,
+  })
+  assert.equal((await badPoints.pick()).kind, 'none-healthy')
+
+  // 401 复核基准改成 60 秒：61 秒后进入复核候选。
+  const shortAuth = createAccountPool({
+    accounts: accounts(row('401', 'authorization_verify_error')),
+    now: () => t0 + 61_000,
+    authRecheckMs: () => 60_000,
+    random: () => 0,
+  })
+  assert.equal((await shortAuth.pick()).kind, 'ok')
+})
+
+test('the new pool/credits knobs show up in the settings card', () => {
+  const descriptor = createLoomyModule().descriptor
+  const fields = describeVendorConfig(descriptor, descriptor.config.defaults, {})
+  const byKey = new Map(fields.map((field) => [field.key, field]))
+  for (const key of [
+    'cooldownMs',
+    'pointsCooldownMs',
+    'authRecheckMs',
+    'creditsFailureTtlMs',
+    'creditsConcurrency',
+    'creditsSpacingMs',
+  ]) {
+    assert.equal(byKey.has(key), true, `配置页缺字段：${key}`)
+    assert.equal(byKey.get(key).type, 'number', `${key} 应该是数字控件`)
+  }
+  assert.equal(byKey.get('authRecheckMs').group, 'limits')
+  assert.equal(byKey.get('creditsConcurrency').group, 'credits')
 })

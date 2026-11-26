@@ -20,7 +20,12 @@ import type {
 } from '../vendor-sdk/contracts.js'
 import { classifyUnavailable, type AccountPool, type UnavailableKind } from './pool.js'
 import type { CreditsReadout } from '../vendor-sdk/contracts.js'
-import { isThrottleFailure, mergeCredits } from './credits.js'
+import {
+  DEFAULT_CREDITS_ACCOUNT_CONCURRENCY,
+  DEFAULT_CREDITS_ACCOUNT_SPACING_MS,
+  isThrottleFailure,
+  mergeCredits,
+} from './credits.js'
 import type {
   AccountRowView,
   AccountView,
@@ -40,17 +45,20 @@ export interface SurfaceOptions {
   now?: () => number
   /** registry 注入：让 `/status` 能回答"provider 到底注册了没有"。 */
   providerState?: () => ProviderState | undefined
+  /**
+   * 逐账号余额读取的节流，由供应商从自己的配置里给（缺省用下面的常量）。
+   *
+   * 这两个数字是**上游风控参数**：同一批账号背靠背请求正是网关眼里"异常调用"的
+   * 形态。允许配置是因为"多少个账号 / 多严的网关"因机器而异，但默认值不变。
+   */
+  creditsThrottle?: () => { concurrency?: number; spacingMs?: number }
 }
 
-/**
- * 逐账号余额读取的并发与间隔。
- *
- * 这两个数字是**上游风控参数**，不是性能参数：同一批账号背靠背请求正是网关
- * 眼里"异常调用"的形态（`docs/raccoon-upstream.md` §7.1、§10）。官方客户端
- * 的本地中继就是 2 路，这里对齐它。
- */
-const CREDITS_ACCOUNT_CONCURRENCY = 2
-const CREDITS_ACCOUNT_SPACING_MS = 120
+/** 配置值夹在合理区间：0 路并发或 1 分钟间隔都不是"更安全"，只是永远读不完。 */
+function clampInt(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min
+  return Math.min(max, Math.max(min, Math.round(value)))
+}
 
 export function createVendorSurface(options: SurfaceOptions): VendorSurface {
   const { descriptor, runtime } = options
@@ -247,7 +255,13 @@ export function createVendorSurface(options: SurfaceOptions): VendorSurface {
         failure: { at: now(), path: 'credits', code: 'not_supported', message: '该供应商不提供逐账号余额。' },
       }
     }
+    /*
+     * 复核窗口内的 401 账号不再自动去问上游；但用户点「刷新」（`force`）时必须真读
+     * 一次——那是他能主动验证"客户端已经换过 token"的唯一动作，拦住它等于让刷新
+     * 按钮对这个账号失效。
+     */
     const knownFailure =
+      readOptions.force !== true &&
       options.pool?.isBenched(account) === true &&
       classifyUnavailable(account.unavailableCode, account.unavailableMessage) === 'auth'
     if (knownFailure) {
@@ -271,7 +285,10 @@ export function createVendorSurface(options: SurfaceOptions): VendorSurface {
    * 分成一条一条之后，前端可以先把账号行画出来，数字随到随填。缓存仍在
    * `core/credits.ts` 的 per-account memo 上，所以重复请求不会重复打上游。
    */
-  const accountCredits = async (accountId: string): Promise<CreditsReadout> => {
+  const accountCredits = async (
+    accountId: string,
+    readOptions: { force?: boolean } = {},
+  ): Promise<CreditsReadout> => {
     if (accounts === undefined) {
       return {
         kind: 'failure',
@@ -286,7 +303,7 @@ export function createVendorSurface(options: SurfaceOptions): VendorSurface {
         failure: { at: now(), path: 'credits', code: 'account_not_found', message: `没有这个账号：${accountId}` },
       }
     }
-    return readOneAccount(account, {})
+    return readOneAccount(account, readOptions.force === true ? { force: true } : {})
   }
 
   const credits = async (creditsOptions: { force?: boolean; withAccounts?: boolean } = {}) => {
@@ -332,6 +349,9 @@ export function createVendorSurface(options: SurfaceOptions): VendorSurface {
       label?: string
       readout: Awaited<ReturnType<NonNullable<typeof driver.readForAccount>>>
     }> = []
+    const throttle = options.creditsThrottle?.() ?? {}
+    const concurrency = clampInt(throttle.concurrency ?? DEFAULT_CREDITS_ACCOUNT_CONCURRENCY, 1, 8)
+    const spacingMs = clampInt(throttle.spacingMs ?? DEFAULT_CREDITS_ACCOUNT_SPACING_MS, 0, 5_000)
     const queue = [...rows]
     const worker = async (): Promise<void> => {
       for (;;) {
@@ -355,10 +375,10 @@ export function createVendorSurface(options: SurfaceOptions): VendorSurface {
           readout: await readOneAccount(account, readOptions),
         })
         // 逐个之间留出间隔：同一批账号背靠背请求正是上游看到的突发形态。
-        if (queue.length > 0) await new Promise((resolve) => setTimeout(resolve, CREDITS_ACCOUNT_SPACING_MS))
+        if (queue.length > 0 && spacingMs > 0) await new Promise((resolve) => setTimeout(resolve, spacingMs))
       }
     }
-    await Promise.all(Array.from({ length: CREDITS_ACCOUNT_CONCURRENCY }, () => worker()))
+    await Promise.all(Array.from({ length: concurrency }, () => worker()))
     // 保持账号表顺序：并发完成顺序不可预测，按 store 顺序重排一次。
     const order = new Map(rows.map((row, index) => [row.id, index]))
     read.sort((left, right) => (order.get(left.account.id) ?? 0) - (order.get(right.account.id) ?? 0))

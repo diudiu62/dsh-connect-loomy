@@ -192,7 +192,10 @@ That row's account cannot be read (expired sign-in, rate limited) while the othe
 Hover for the reason and sign that account in again.
 
 **Switched account but the number did not change?**
-Press **Refresh** in the drawer; otherwise the host answers from a 60-second cache.
+Press **↻** in the drawer — it re-reads the total **and every row** (the host otherwise answers
+from a 60-second cache, and a failed read has its own quiet period). "Recheck / refresh" in the
+settings card's account section takes the same path, so an account you just topped up — or whose
+desktop client rotated its token — shows the result after one press.
 
 **Points show as unavailable?**
 That account's sign-in expired. Sign in again — the other accounts are unaffected.
@@ -202,6 +205,12 @@ It is not banned: after **30 minutes** (doubling to 6 hours on repeated failures
 retries it once — and only when every other account is unusable. If the desktop client has
 already rotated its token, pressing ↻ in the drawer (or waiting for that recheck) puts it back
 into rotation, so you do not have to sign in again to an account that is actually fine.
+
+**Can those waits be tuned?**
+Yes. The settings card has a "Rate limits" and a "Points" group: the base failure window, how
+long an out-of-points account sits out, how soon a dead login is rechecked, the retry interval after
+a failed balance read, and the concurrency/spacing used when reading per-account balances. Defaults
+are what the docs quote; changes apply on the next call, and blank/invalid values fall back.
 
 **What happens to an account that runs out of points?**
 The moment a read reports `available` at 0, that account leaves the rotation (the drawer marks it

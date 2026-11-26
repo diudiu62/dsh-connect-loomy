@@ -442,3 +442,120 @@ test('the balance read moves to the www origin, keeping the bare domain as fallb
   // 自定义端口/子域也照常处理。
   assert.equal(wwwPointsUrl('http://example.test:8080/p'), 'http://www.example.test:8080/p')
 })
+
+test('the failure window is configurable', async () => {
+  let loads = 0
+  let clock = 1_000
+  const store = createCreditsStore({
+    ttlMs: () => 60_000,
+    failureTtlMs: () => 5_000,
+    now: () => clock,
+    load: async () => {
+      loads += 1
+      throw new Error('403 status code (no body)')
+    },
+  })
+  await store.read()
+  await store.read()
+  assert.equal(loads, 1, '配置的 5 秒内不再重试')
+  clock += 5_001
+  await store.read()
+  assert.equal(loads, 2, '过了配置窗口就允许再试')
+})
+
+/**
+ * 单条额度（`credits/account`）的 `force`：用户点刷新时必须真的重读。
+ *
+ * 以前这条路由没有 force，抽屉的 ↻ 只刷新总额，每一行还是缓存里的旧数字——
+ * 用户看到的是"按钮没反应"，而刚充值/刚恢复的账号也不会被复读。
+ */
+test('force re-reads a single account instead of answering from the cache', async () => {
+  const { createVendorSurface } = await import('../../lib/index.js')
+  let reads = 0
+  // 真正的 credits store（memo 在它里面，surface 只是转发）。
+  const credits = createCreditsStore({
+    ttlMs: () => 60_000,
+    load: async () => ({ fields: { available: 1 }, fetchedAt: 0 }),
+    loadForAccount: async () => {
+      reads += 1
+      return { fields: { available: reads }, fetchedAt: reads }
+    },
+  })
+  const runtime = {
+    credits,
+    accounts: {
+      list: async () => [{ id: 'a', material: 'x', origin: 'plugin' }],
+      routeOf: () => 'demo',
+      displayNameOf: () => 'Demo',
+      markUnavailable: async () => undefined,
+      markHealthy: async () => undefined,
+    },
+    credentials: { read: async () => ({ found: false, candidates: [] }) },
+  }
+  const surface = createVendorSurface({
+    descriptor: { id: 'demo', displayName: 'Demo', accent: '#000', capabilities: {} },
+    runtime,
+  })
+
+  const first = await surface.accountCredits('a')
+  assert.equal(first.kind, 'ok')
+  const cached = await surface.accountCredits('a')
+  assert.equal(cached.kind, 'ok')
+  assert.equal(reads, 1, '不带 force 时命中 memo')
+
+  const forced = await surface.accountCredits('a', { force: true })
+  assert.equal(forced.kind, 'ok')
+  assert.equal(reads, 2, 'force 真的打了一次上游')
+})
+
+/**
+ * 刷新要能穿透 401 复核窗口。
+ *
+ * 窗口内的失效账号平时不去问上游（省掉必然失败的往返），但用户点「刷新」就是想
+ * 验证"客户端已经换过 token"——拦住它等于让刷新按钮对这个账号失效。
+ */
+test('force re-reads an account that is still inside its auth recheck window', async () => {
+  const { createVendorSurface } = await import('../../lib/index.js')
+  let reads = 0
+  const credits = createCreditsStore({
+    ttlMs: () => 60_000,
+    load: async () => ({ fields: { available: 1 }, fetchedAt: 0 }),
+    loadForAccount: async () => {
+      reads += 1
+      return { fields: { available: 7 }, fetchedAt: reads }
+    },
+  })
+  const runtime = {
+    credits,
+    accounts: {
+      list: async () => [
+        {
+          id: 'a',
+          material: 'x',
+          origin: 'plugin',
+          unavailableAt: 1,
+          unavailableCode: '401',
+          unavailableMessage: 'authorization_verify_error',
+        },
+      ],
+      routeOf: () => 'demo',
+      displayNameOf: () => 'Demo',
+      markUnavailable: async () => undefined,
+      markHealthy: async () => undefined,
+    },
+    credentials: { read: async () => ({ found: false, candidates: [] }) },
+  }
+  const surface = createVendorSurface({
+    descriptor: { id: 'demo', displayName: 'Demo', accent: '#000', capabilities: {} },
+    runtime,
+    pool: { isBenched: () => true },
+  })
+
+  const cached = await surface.accountCredits('a')
+  assert.equal(cached.kind, 'failure', '窗口内直接用记录的失败回答')
+  assert.equal(reads, 0, '窗口内不自动打上游')
+
+  const forced = await surface.accountCredits('a', { force: true })
+  assert.equal(forced.kind, 'ok')
+  assert.equal(reads, 1, '刷新穿透窗口，真的读了一次')
+})

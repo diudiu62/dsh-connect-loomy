@@ -16,7 +16,7 @@
  * @module dsh-connect-desktop/client/capability/AccountPanel
  */
 
-import { useCallback, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import type { AccountsView, AuthStateView, CreditsView, PoolStateView, VendorStatusView } from '../../shared/views.js'
 import { CardButton, Notice, Section } from '../components/common.js'
 import { failureMessage, type CardT } from '../components/types.js'
@@ -60,18 +60,34 @@ export function AccountPanel({ t, vendor, csrf, onChanged }: AccountPanelProps) 
   )
   const authState = useVendorRoute(loadAuth, hasLogin)
 
+  /**
+   * 用户按「重新检测 / 刷新」时让额度读取带一次 `force=1`。
+   *
+   * 用 ref 而不是"计数 > 0 就一直 force"：后者会让这次刷新之后**每一次**读取都
+   * 绕过缓存（换个页签回来也 force），把 60 秒缓存直接废掉。这里只消费一次。
+   */
+  const forceNextCredits = useRef(false)
   const loadCredits = useCallback(
-    (signal: AbortSignal) =>
-      hasCredits
-        ? /*
-           * 只读总额：每行余额改由 `useAccountCredits` 一条一条懒加载。
-           * 一次拿全要等所有账号读完（90 个账号 5 秒以上），账号页会先空一片。
-           */
-          requestVendor<CreditsView>({ vendorId, suffix: 'credits', signal })
-        : Promise.resolve({ kind: 'ok' as const, value: { fields: {}, fetchedAt: 0 } }),
+    (signal: AbortSignal) => {
+      if (!hasCredits) return Promise.resolve({ kind: 'ok' as const, value: { fields: {}, fetchedAt: 0 } })
+      const force = forceNextCredits.current
+      forceNextCredits.current = false
+      /*
+       * 只读总额：每行余额改由 `useAccountCredits` 一条一条懒加载。
+       * 一次拿全要等所有账号读完（90 个账号 5 秒以上），账号页会先空一片。
+       */
+      return requestVendor<CreditsView>({
+        vendorId,
+        suffix: 'credits',
+        ...(force ? { query: 'force=1' } : {}),
+        signal,
+      })
+    },
     [vendorId, hasCredits],
   )
   const credits = useVendorRoute(loadCredits, hasCredits)
+  /** 逐行额度的刷新票据：每次「重新检测」递增一次（仅供 `useAccountCredits`）。 */
+  const [creditsTick, setCreditsTick] = useState(0)
 
   const loadPool = useCallback(
     (signal: AbortSignal) => requestVendor<PoolStateView>({ vendorId, suffix: 'pool', signal }),
@@ -89,6 +105,9 @@ export function AccountPanel({ t, vendor, csrf, onChanged }: AccountPanelProps) 
   const [openPanel, setOpenPanel] = useState<'add' | 'transfer' | null>(null)
 
   const reloadAll = useCallback(async (): Promise<void> => {
+    // 总额：下一次读取带 force（只消费一次）；逐行：票据递增触发全量重读。
+    forceNextCredits.current = true
+    setCreditsTick((tick) => tick + 1)
     await Promise.all([
       hasAccounts ? accounts.reload({ silent: true }) : Promise.resolve(null),
       hasCredits ? credits.reload({ silent: true }) : Promise.resolve(null),
@@ -134,6 +153,7 @@ export function AccountPanel({ t, vendor, csrf, onChanged }: AccountPanelProps) 
     vendorId,
     accountIds: rows.map((row) => row.id),
     enabled: hasCredits,
+    refreshToken: creditsTick,
   })
   const accountsFailure = failureMessage(accounts.state, t)
 

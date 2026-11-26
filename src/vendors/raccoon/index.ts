@@ -41,6 +41,9 @@ import type {
 } from '../../vendor-sdk/contracts.js'
 import type { AuthLoginView, AuthLogoutView, AuthSendCodeView, AuthStateView } from '../../shared/views.js'
 import {
+  DEFAULT_AUTH_RECHECK_MS,
+  DEFAULT_POINTS_COOLDOWN_MS,
+  DEFAULT_POOL_COOLDOWN_MS,
   NO_POINTS_CODE,
   POOL_COOLING_CODE,
   classifyUnavailable,
@@ -57,7 +60,13 @@ import {
   type DesktopIdentity,
 } from '../../core/accounts.js'
 import { createCatalogStore } from '../../core/catalog.js'
-import { applyCreditRead, createCreditsStore } from '../../core/credits.js'
+import {
+  CREDITS_FAILURE_TTL_MS,
+  DEFAULT_CREDITS_ACCOUNT_CONCURRENCY,
+  DEFAULT_CREDITS_ACCOUNT_SPACING_MS,
+  applyCreditRead,
+  createCreditsStore,
+} from '../../core/credits.js'
 import { createVendorPreferences } from '../../core/preferences.js'
 import { vendorStateStore } from '../../core/state.js'
 import {
@@ -144,6 +153,17 @@ export const RACCOON_CONFIG_DEFAULTS = {
    * （asar `main.cjs` `upstreams.size >= 2 → 429`），照抄这个形态。
    */
   concurrency: 2,
+  /**
+   * 池窗口与积分读取节流（与 Loomy 同一套默认值，来自 core 常量）。
+   *
+   * 用户可以在设置卡片里按自己的账号数量/网关严格程度调整；非法值由 core 退回默认。
+   */
+  cooldownMs: DEFAULT_POOL_COOLDOWN_MS,
+  pointsCooldownMs: DEFAULT_POINTS_COOLDOWN_MS,
+  authRecheckMs: DEFAULT_AUTH_RECHECK_MS,
+  creditsFailureTtlMs: CREDITS_FAILURE_TTL_MS,
+  creditsConcurrency: DEFAULT_CREDITS_ACCOUNT_CONCURRENCY,
+  creditsSpacingMs: DEFAULT_CREDITS_ACCOUNT_SPACING_MS,
 } as const
 
 /**
@@ -151,8 +171,9 @@ export const RACCOON_CONFIG_DEFAULTS = {
  */
 export const RACCOON_CONFIG_GROUPS: ConfigGroupDeclaration[] = [
   { id: 'connection', labelKey: 'config.group.connection', keys: ['enabled', 'baseURL', 'pointsURL', 'clientVersion', 'orgCode', 'nationCode'] },
-  { id: 'cache', labelKey: 'config.group.cache', keys: ['catalogTtlMs', 'creditsTtlMs'] },
-  { id: 'limits', labelKey: 'config.group.limits', keys: ['concurrency'] },
+  { id: 'cache', labelKey: 'config.group.cache', keys: ['catalogTtlMs'] },
+  { id: 'credits', labelKey: 'config.group.credits', keys: ['creditsTtlMs', 'creditsFailureTtlMs', 'creditsConcurrency', 'creditsSpacingMs'] },
+  { id: 'limits', labelKey: 'config.group.limits', keys: ['concurrency', 'cooldownMs', 'pointsCooldownMs', 'authRecheckMs'] },
   { id: 'models', labelKey: 'config.group.models', keys: ['visionModelIds', 'textOnlyModelIds'] },
 ]
 
@@ -167,6 +188,12 @@ export const RACCOON_CONFIG_SCHEMA = z.object({
   catalogTtlMs: z.natural().default(RACCOON_CONFIG_DEFAULTS.catalogTtlMs).description('模型目录缓存毫秒'),
   creditsTtlMs: z.natural().default(RACCOON_CONFIG_DEFAULTS.creditsTtlMs).description('积分余额缓存毫秒'),
   concurrency: z.natural().default(RACCOON_CONFIG_DEFAULTS.concurrency).description('每个账号同时打到上游的请求数上限（官方客户端形态是 2；0 = 不限）'),
+  cooldownMs: z.natural().default(RACCOON_CONFIG_DEFAULTS.cooldownMs).description('失败后暂停该账号的基础窗口（毫秒）'),
+  pointsCooldownMs: z.natural().default(RACCOON_CONFIG_DEFAULTS.pointsCooldownMs).description('积分不足时暂停该账号的时长（毫秒）'),
+  authRecheckMs: z.natural().default(RACCOON_CONFIG_DEFAULTS.authRecheckMs).description('登录失效后首次自动复核的等待（毫秒；连续失败按 2 倍升到 6 小时封顶）'),
+  creditsFailureTtlMs: z.natural().default(RACCOON_CONFIG_DEFAULTS.creditsFailureTtlMs).description('积分读取失败后的重试间隔（毫秒）'),
+  creditsConcurrency: z.natural().default(RACCOON_CONFIG_DEFAULTS.creditsConcurrency).description('逐账号读余额的并发数（1-8）'),
+  creditsSpacingMs: z.natural().default(RACCOON_CONFIG_DEFAULTS.creditsSpacingMs).description('逐账号读余额的请求间隔（毫秒）'),
   visionModelIds: z.array(z.string()).default([...RACCOON_CONFIG_DEFAULTS.visionModelIds]).description('强制声明支持图片的模型 id'),
   textOnlyModelIds: z
     .array(z.string())
@@ -280,7 +307,19 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
         const fallback = RACCOON_CONFIG_DEFAULTS[key]
         return typeof value === 'string' && value.trim().length > 0 ? value.trim() : String(fallback)
       }
-      const numberSetting = (key: 'catalogTtlMs' | 'creditsTtlMs' | 'concurrency'): number => {
+      /** 数值型配置的读取（含池窗口与积分节流）；缺省回落到声明的默认值。 */
+      const numberSetting = (
+        key:
+          | 'catalogTtlMs'
+          | 'creditsTtlMs'
+          | 'concurrency'
+          | 'cooldownMs'
+          | 'pointsCooldownMs'
+          | 'authRecheckMs'
+          | 'creditsFailureTtlMs'
+          | 'creditsConcurrency'
+          | 'creditsSpacingMs',
+      ): number => {
         const value = rawSetting(key)
         return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : RACCOON_CONFIG_DEFAULTS[key]
       }
@@ -324,7 +363,12 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
        * 存在内存里的代价是重启后忘掉，对一个由 JWT 重新推导的提示值来说是对的。
        */
       /** 桌面令牌的内存 bench（core 共享实现：不能持久化，但必须记着）。 */
-      const desktopBench = createDesktopBench({ now })
+      const desktopBench = createDesktopBench({
+        now,
+        cooldownMs: () => numberSetting('cooldownMs'),
+        pointsCooldownMs: () => numberSetting('pointsCooldownMs'),
+        authRecheckMs: () => numberSetting('authRecheckMs'),
+      })
 
       const desktopSnapshot = (): RaccoonAuthSnapshot => readAuth()
 
@@ -367,6 +411,10 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
         routeBase: RACCOON_PROVIDER_ID,
         displayName: RACCOON_DISPLAY_NAME,
         desktop: desktopIdentity,
+        // 窗口在失败那一刻写进账号文件，账号库必须读同一份配置（见 core/accounts.ts）。
+        cooldownMs: () => numberSetting('cooldownMs'),
+        pointsCooldownMs: () => numberSetting('pointsCooldownMs'),
+        authRecheckMs: () => numberSetting('authRecheckMs'),
         /**
          * 从 JWT 的 `sub` 补出稳定标识。
          *
@@ -538,6 +586,10 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
       const pool = createAccountPool({
         accounts,
         now,
+        // 三个窗口都从配置读；非法值由 core 退回默认（误配置不会把池变成永久禁用）。
+        cooldownMs: () => numberSetting('cooldownMs'),
+        pointsCooldownMs: () => numberSetting('pointsCooldownMs'),
+        authRecheckMs: () => numberSetting('authRecheckMs'),
         ...(options.random === undefined ? {} : { random: options.random }),
       })
 
@@ -1040,6 +1092,7 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
          * helper 会原样跳过——"读不到"不是"没钱"。
          */
         onRead: (view, account) => applyCreditRead(view, account, accounts),
+        failureTtlMs: () => numberSetting('creditsFailureTtlMs'),
       })
 
       // ── 登录（协议在 auth-flow.ts） ──────────────────────────────────────
@@ -1181,6 +1234,11 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
          * 0（或负）表示不限。改了设置下一次调用就生效——闸门每次取号都现读。
          */
         concurrency: () => numberSetting('concurrency'),
+        /* 逐账号读余额的节流交给 core（同一批账号被打一遍，属于上游风控形态）。 */
+        creditsThrottle: () => ({
+          concurrency: numberSetting('creditsConcurrency'),
+          spacingMs: numberSetting('creditsSpacingMs'),
+        }),
         credentials,
         preferences,
         accounts,

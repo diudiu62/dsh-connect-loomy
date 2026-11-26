@@ -385,6 +385,8 @@ export {
   isThrottleFailure,
   mergeCredits,
   CREDITS_FAILURE_TTL_MS,
+  DEFAULT_CREDITS_ACCOUNT_CONCURRENCY,
+  DEFAULT_CREDITS_ACCOUNT_SPACING_MS,
   ZERO_POINTS_MESSAGE,
 } from './core/credits.js'
 export {

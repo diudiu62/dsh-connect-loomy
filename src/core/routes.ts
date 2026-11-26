@@ -169,7 +169,8 @@ export function planVendorRoutes(options: PlanOptions): RouteSpec[] {
         if (id === null || id.length === 0) {
           return { ok: false, error: { code: 'bad_request', message: '缺少账号 id。' } } as const
         }
-        const readout = await surface.accountCredits(id)
+        // `force=1` 用于「刷新」：用户明确要求重读时不能被 60s 缓存（和负缓存）回答。
+        const readout = await surface.accountCredits(id, { force: query.get('force') === '1' })
         if (readout.kind === 'failure') {
           // HTTP 200 + ok:false：这一行要能显示上游原话，而不是"路由不存在"。
           return { ok: false, error: { code: readout.failure.code, message: readout.failure.message } } as const
