@@ -13,11 +13,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import {
+  NO_POINTS_CODE,
   POOL_COOLING_CODE,
   createLoomyModule,
   createVendorDeps,
+  disqualifiesAccount,
   disqualifiesFailureCode,
 } from '../../lib/index.js'
+import { jsonResponse, pointsBody } from './helpers.mjs'
 
 async function runtimeIn(dir) {
   const module = createLoomyModule()
@@ -178,4 +181,56 @@ test('the cooling error points at the adopt path only when a desktop session exi
     else process.env['LOOMY_AUTH_SESSION_FILE'] = saved
     rmSync(dir2, { recursive: true, force: true })
   }
+})
+
+/**
+ * 空流 + 零余额：必须认出来，并归到额度类暂停。
+ *
+ * Loomy 把失败报成 HTTP 200 + envelope（`积分不足`），pi-ai 只看得到"没有
+ * finish_reason"，于是归类成可重试的 `TRANSPORT`——错误文案里根本没有"积分不足"
+ * 四个字。旧实现因此既不停账号、抽屉里也没有徽标，用户只能看到同一句话反复出现。
+ * 这里钉住新行为：探测到可用余额为 0 就升级成 `no_points`（池据此暂停）。
+ */
+test('an empty stream from a zero-balance account is upgraded to no_points', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'loomy-points-'))
+  const saved = process.env['LOOMY_AUTH_SESSION_FILE']
+  process.env['LOOMY_AUTH_SESSION_FILE'] = join(dir, 'no-session.json')
+  const original = globalThis.fetch
+  globalThis.fetch = async (input) => {
+    const url = String(input)
+    if (url.includes('/points/records')) {
+      return jsonResponse(pointsBody({ balance: 0, dailyBalance: 0, availableBalance: 0 }))
+    }
+    return jsonResponse({ code: '000000', desc: 'ok', data: {} })
+  }
+  t.after(() => {
+    globalThis.fetch = original
+  })
+  try {
+    const runtime = await runtimeIn(dir)
+    const added = await runtime.accounts.add({ kind: 'credentials', material: 's'.repeat(40), label: 'zero' })
+    const upgraded = await runtime.chat.explainAmbiguousFailure({ accountId: added.id })
+    assert.equal(upgraded?.code, NO_POINTS_CODE, '零余额的空流要升级成额度类失败')
+    // 池据此会暂停这个账号：code 必须在 disqualify 集合里。
+    assert.equal(disqualifiesFailureCode(NO_POINTS_CODE), true)
+
+    // 有额度时保持原样（真正的截断仍可重试，不误伤健康账号）。
+    globalThis.fetch = async (input) => {
+      const url = String(input)
+      if (url.includes('/points/records')) return jsonResponse(pointsBody())
+      return jsonResponse({ code: '000000', desc: 'ok', data: {} })
+    }
+    const healthy = await runtime.chat.explainAmbiguousFailure({ accountId: added.id })
+    assert.equal(healthy, undefined, '还有额度就不要改写结论')
+  } finally {
+    if (saved === undefined) delete process.env['LOOMY_AUTH_SESSION_FILE']
+    else process.env['LOOMY_AUTH_SESSION_FILE'] = saved
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('"no points" 这类文案也必须被归因（与 classifyUnavailable 同一条判定）', () => {
+  assert.equal(disqualifiesAccount('no points left'), true)
+  assert.equal(disqualifiesAccount('insufficient_quota'), true)
+  assert.equal(disqualifiesAccount('socket hang up'), false)
 })

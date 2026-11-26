@@ -21,7 +21,14 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { AccountBenchVerdict, AccountDriver, AccountInput, DocumentStore, StoredAccount } from '../vendor-sdk/contracts.js'
 import { isRecord } from '../shared/text.js'
-import { DEFAULT_POOL_COOLDOWN_MS, RATE_LIMIT_CODE, classifyUnavailable, pointsCooldownMs, rateLimitCooldownMs } from './pool.js'
+import {
+  DEFAULT_POOL_COOLDOWN_MS,
+  RATE_LIMIT_CODE,
+  authRecheckCooldownMs,
+  classifyUnavailable,
+  pointsCooldownMs,
+  rateLimitCooldownMs,
+} from './pool.js'
 
 /** The synthetic id of the desktop client's own sign-in. */
 export const DESKTOP_ACCOUNT_ID = 'desktop'
@@ -437,6 +444,17 @@ export function createAccountsStore(options: AccountsStoreOptions): AccountsStor
         const match = current.accounts.find((account) => account.id === id)
         if (match === undefined) return current
         const previousUntil = match.unavailableUntil
+        /*
+         * 阶梯只对**同一类**失败升级。
+         *
+         * 不然"两次限流 → 一次 401"会把 401 直接推到第三级（2 小时），因为 401
+         * 的阶梯数被限流那两次抬高了。类别切换说明这次是另一件事，从第一级重新算。
+         */
+        const previousKind =
+          match.unavailableCode === undefined
+            ? undefined
+            : classifyUnavailable(match.unavailableCode, match.unavailableMessage)
+        const stillBenched = previousUntil !== undefined && at < previousUntil
         match.unavailableAt = at
         match.unavailableCode = code
         match.unavailableMessage = message
@@ -449,10 +467,23 @@ export function createAccountsStore(options: AccountsStoreOptions): AccountsStor
            *
            * 重启不会把一个还被限制的账号放回池里——档位和解禁时刻都在文件里。
            */
-          const stillBenched = previousUntil !== undefined && at < previousUntil
-          const streak = (stillBenched ? (match.unavailableStreak ?? 1) : 0) + 1
+          const streak = (stillBenched && previousKind === 'temporary' ? (match.unavailableStreak ?? 1) : 0) + 1
           match.unavailableStreak = streak
           windowMs = rateLimitCooldownMs(streak, baseCooldownMs())
+          match.unavailableUntil = at + windowMs
+          recoverAt = at + windowMs
+        } else if (classifyUnavailable(code, message) === 'auth') {
+          /*
+           * 401 / 密钥失效：**不是永久**，而是一段很长的复核窗口。
+           *
+           * 钉死在"登录已失效"上会让账号再也不回来——即使桌面客户端自己已经换过
+           * token、多设备互踢结束、网关撤销了误判。窗口按连续命中数阶梯升到六小时，
+           * 落盘后重启也算数；到点后池会把它作为**复核**候选（只在没有干净账号时），
+           * 或者一次成功的余额读取直接把它放回来（token 有效性已被证明）。
+           */
+          const streak = (stillBenched && previousKind === 'auth' ? (match.unavailableStreak ?? 1) : 0) + 1
+          match.unavailableStreak = streak
+          windowMs = authRecheckCooldownMs(streak)
           match.unavailableUntil = at + windowMs
           recoverAt = at + windowMs
         } else if (classifyUnavailable(code, message) === 'points') {
@@ -461,7 +492,7 @@ export function createAccountsStore(options: AccountsStoreOptions): AccountsStor
            *
            * 两个都要：不落盘的话，重启就把一个零余额账号放回池里；写基础窗口的话，
            * 它会每十分钟被挑一次、烧一次必然失败的调用。解禁主路径是"读到余额
-           * 又大于 0 时 markHealthy"（见 `core/credits.ts#applyZeroPoints`）。
+           * 又大于 0 时 markHealthy"（见 `core/credits.ts#applyCreditRead`）。
            */
           delete match.unavailableStreak
           windowMs = pointsCooldownMs()

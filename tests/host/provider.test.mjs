@@ -21,6 +21,7 @@ import {
   createAuthStore,
   createProviderRuntime,
   displayNameFor,
+  isOpaqueFailure,
   prepareLoomyHeaders,
   thinkingLevelMapFor,
   toPiModel,
@@ -951,4 +952,22 @@ test('a host without an attachment provider explains the missing capability', as
     globalThis.fetch = original
   }
   assert.equal(calls.length, 0, 'the capability check fails before any I/O')
+})
+
+/**
+ * 不透明 4xx 才值得探测。
+ *
+ * 网关吞掉 body 时 SDK 只能给 `400 status code (no body)`：没有业务码也没有文案，
+ * 关键词判定必然落空。这类失败交给供应商读一次余额（`explainAmbiguousFailure`），
+ * 其余失败保持原样，不多打上游。
+ */
+test('only body-less 4xx failures are treated as opaque', () => {
+  assert.equal(isOpaqueFailure('CALL_FAILED', '400 status code (no body)'), true)
+  assert.equal(isOpaqueFailure('TRANSPORT', '403 status code (no body)'), true)
+  // 已经明确的失败：不重复探测。
+  assert.equal(isOpaqueFailure('RATE_LIMIT', '429 status code (no body)'), false)
+  assert.equal(isOpaqueFailure('AUTH', '401 status code (no body)'), false)
+  // 有文案的失败：按文案归因，不额外打上游。
+  assert.equal(isOpaqueFailure('CALL_FAILED', '积分不足，请充值'), false)
+  assert.equal(isOpaqueFailure('TRANSPORT', 'Stream ended without finish_reason'), false)
 })

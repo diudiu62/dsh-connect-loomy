@@ -366,6 +366,10 @@ node:crypto 抛 `Invalid key length`。现在第二参数改为忽略的 `nation
   3 路并发仍会把网关的突发限流打出来）；
 - 逐账号**不取账单**（那是 N 倍的请求，且明细只需在总额层面展示一次）；
 - 余额失败**不伪造 0**，如实报错；账单失败**不影响余额**；
+- **空流 / 无 body 的失败要探一次余额**：网关吞掉 body 时只有
+  `400 status code (no body)`，文案里没有任何可识别关键词——池不会暂停账号，
+  抽屉里也没有徽标。`ChatDriver#explainAmbiguousFailure`（两家都实现）在这种情况下
+  读一次余额，可用为 0 就升级成 `no_points`；
 - **失败负缓存 60 秒**（`CREDITS_FAILURE_TTL_MS`）：一个 key 失败之后窗口内不再
   打上游，直接把同一个失败重放给界面；窗口内用户点 ↻（`force=1`）仍然真的再试。
   这是最关键的一条——没有它，"被限流"会被自己的重试续命；
@@ -429,10 +433,14 @@ OpenAI 标准错误：
    不必等上游回一句失败；余额读回正数就 `markHealthy` 立刻解除。余额桶自己被
    限流（`partial: 'balance_unavailable'`，`fields` 为空）时**不动池**：读不到数字
    不是"没钱"。
-6. **逐账号设备标识**：`core/accounts.ts` 给每个插件账号生成一个 uuid
+6. **401 是复核，不是永久**：令牌失效的账号进 30 分钟 → 6 小时的复核阶梯（`
+   authRecheckCooldownMs`），到点后只在没有干净账号时被挑中复核一次；任何一次成功的
+   余额读取也会解除它。旧行为是"永不回来"，代价是客户端自己换过 token 之后，用户
+   只能重新登录一个其实已经好的账号。
+7. **逐账号设备标识**：`core/accounts.ts` 给每个插件账号生成一个 uuid
    （与官方 `clientDeviceId` 同形），聊天/目录/余额请求按账号发送；桌面端身份
    仍用客户端自己的那份。
-7. **请求头对齐**：平台值按 `process.platform` 映射、版本号运行时读 aapp.asar
+8. **请求头对齐**：平台值按 `process.platform` 映射、版本号运行时读 aapp.asar
    （读不到才用常量 `1.2.0`），补 `X-Client-Name: raccoon-work` 与
    `X-Client-Page: background`。
 

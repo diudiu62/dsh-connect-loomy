@@ -42,7 +42,7 @@ export const DEFAULT_POOL_COOLDOWN_MS = 10 * 60 * 1000
  * "我刚充了钱"无路可走。
  *
  * 恢复的主路径其实不是等：两家供应商读到余额后，只要 `available > 0` 就会
- * `markHealthy`（`core/credits.ts#applyZeroPoints`），所以充值/每日刷新之后
+ * `markHealthy`（`core/credits.ts#applyCreditRead`），所以充值/每日刷新之后
  * 下一次读余额就会把账号放回池里。这个窗口只是"用户完全不看界面"时的兜底。
  */
 export const DEFAULT_POINTS_COOLDOWN_MS = 30 * 60 * 1000
@@ -69,6 +69,29 @@ export const RATE_LIMIT_COOLDOWN_STEPS = [1, 2, 4, 8, 16] as const
 
 /** Upper bound for the exponential rate-limit cooldown (six hours). */
 export const RATE_LIMIT_COOLDOWN_MAX_MS = 6 * 60 * 60 * 1000
+
+/**
+ * 401 / 密钥失效的**复核**窗口（第一级 30 分钟）。
+ *
+ * 为什么不是"永久"：把账号钉死在"登录已失效"上，意味着即使桌面客户端自己已经把
+ * token 轮换过、多设备互踢结束了、网关的误判撤销了，插件也永远不会再试一次——
+ * 用户能做的只剩"重新登录"这一条，而他看到的账号其实已经好了。反之，每次调用都
+ * 去试一个真死的账号同样是浪费。折中是**长退避 + 只在没有干净账号时才复核**：
+ * 30 分钟 → 1h → 2h → 4h → 6h，窗口内照旧跳过。
+ *
+ * 复核失败不会重置用户的体验：窗口按连续命中数升档，真正死掉的账号最多每六小时
+ * 被撞一次，且只在其它账号都不可用时才会发生（见 `pick()`）。
+ */
+export const DEFAULT_AUTH_RECHECK_MS = 30 * 60 * 1000
+
+/** Upper bound for the auth recheck window (six hours). */
+export const AUTH_RECHECK_MAX_MS = 6 * 60 * 60 * 1000
+
+/** How long an account waits after its Nth consecutive 401 before being retried. */
+export function authRecheckCooldownMs(consecutiveHits: number, baseMs: number = DEFAULT_AUTH_RECHECK_MS): number {
+  const step = RATE_LIMIT_COOLDOWN_STEPS[Math.min(Math.max(consecutiveHits - 1, 0), RATE_LIMIT_COOLDOWN_STEPS.length - 1)]
+  return Math.min(baseMs * (step ?? 1), AUTH_RECHECK_MAX_MS)
+}
 
 /**
  * How long an account stays out of rotation after its Nth consecutive
@@ -99,15 +122,17 @@ export function isRiskControlLimit(message?: string): boolean {
 }
 
 /**
- * Failures that will **never** fix themselves by waiting.
+ * Failures that mean "this login is dead **right now**".
  *
- * A 401 / `authorization_verify_error` / expired token is not a rate limit: after
- * the cooldown the account is still dead, and trying it again only spends one
- * more failed call. Those stay out of rotation until something actually changes
- * the account (a successful call, a re-login, a re-import).
+ * A 401 / `authorization_verify_error` / expired token is not a rate limit: waiting
+ * ten minutes will not fix it, so it must not share the rate-limit ladder. It is
+ * also not the last word — the desktop client rotates its own token, a multi-device
+ * kick ends, and a gateway can withdraw a false 401 — so the account sits out for a
+ * **long** window ({@link authRecheckCooldownMs}) and is then retried once, only
+ * when no clean account is left (see `pick()`).
  *
- * Kept as a separate pattern from {@link disqualifiesAccount} on purpose: that
- * one answers "skip it for now", this one answers "do not come back".
+ * Kept as a separate pattern from {@link disqualifiesAccount} on purpose: that one
+ * answers "skip it for now", this one answers "skip it for a long time".
  */
 const AUTH_FAILURE =
   /MISSING[_\s]?CREDENTIAL|authorization_verify_error|invalid[_\s-]?api[_\s-]?key|unauthori[sz]ed|\b(401|200003)\b|登录已失效|登录态已过期|令牌.*过期|token.*(?:expired|invalid)/iu
@@ -197,7 +222,16 @@ export function disqualifiesFailureCode(code: string | undefined): boolean {
 /** Does this failure mean "skip that account next time"? */
 export function disqualifiesAccount(text: string | undefined, extra?: RegExp): boolean {
   if (text === undefined) return false
-  return DISQUALIFYING.test(text) || extra?.test(text) === true
+  if (DISQUALIFYING.test(text)) return true
+  /*
+   * 与 `classifyUnavailable` 共用一条判定。
+   *
+   * 两份正则曾经漂移过：`classifyUnavailable` 认得 `no points`（`POINTS_FAILURE`），
+   * 而这里只认 `quota|insufficient`——于是上游回一句 "no points" 时，账号被正确地
+   * 归成"额度用完"，却**没有**被暂停，界面上的徽标自然也不会出现。
+   */
+  if (classifyUnavailable(undefined, text) !== 'temporary') return true
+  return extra?.test(text) === true
 }
 
 /**
@@ -218,9 +252,15 @@ export function isRateLimitFailure(code?: string, message?: string): boolean {
 /** One benched identity's state. */
 export interface DesktopBenchStatus {
   benched: boolean
-  /** 永久失效（登录态/密钥）：等到"可以再试"只会换来同一个错误。 */
+  /**
+   * 上次失败是 auth 类（登录态/密钥）。
+   *
+   * 不再等于"永不回来"：它也会在 {@link authRecheckCooldownMs} 之后被复核一次。
+   * 保留这个字段是因为**错误文案**要据此分叉——auth 类该引导重新登录，限流类该
+   * 引导等一会儿，两者共用一句话等于让用户去修一个没坏的东西。
+   */
   permanent: boolean
-  /** 解禁时刻（epoch ms）；永久失效时没有。 */
+  /** 解禁（或可复核）时刻，epoch ms。 */
   until?: number
 }
 
@@ -237,7 +277,7 @@ export interface DesktopBenchStatus {
  * 两家的表现会莫名其妙地不同。
  */
 export interface DesktopBench {
-  /** 记一次失败；返回实际窗口（永久失效返回 `undefined`，它没有恢复时间）。 */
+  /** 记一次失败；返回实际窗口（auth 类也有窗口：到点复核一次）。 */
   markUnavailable(id: string, code: string, message: string): AccountBenchVerdict | undefined
   /** 一次成功调用清空全部失败状态。 */
   markHealthy(id: string): void
@@ -253,29 +293,40 @@ export function createDesktopBench(
     const value = options.cooldownMs?.()
     return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : DEFAULT_POOL_COOLDOWN_MS
   }
-  const entries = new Map<string, { at: number; until?: number; streak?: number; code: string; permanent: boolean }>()
+  const entries = new Map<
+    string,
+    { at: number; until?: number; streak?: number; code: string; kind: UnavailableKind }
+  >()
 
   return {
     markUnavailable(id, code, message) {
       const previous = entries.get(id)
-      if (previous?.permanent === true) return undefined
       const at = now()
+      const kind = classifyUnavailable(code, message)
       /*
-       * 额度类是**平窗**：不升阶梯，也不共用基础值。
+       * 三条不同的曲线，别混：
        *
-       * 一个零余额账号每次重试都会拿到同一句"积分不足"，阶梯在这里只会在
-       * 用户充完钱之后把人挡在门外；而基础窗口（10 分钟）又太短，等于每十分钟
-       * 拿用户的账号去撞一次墙。见 `pointsCooldownMs`。
+       * - **限流**：阶梯（10 → 160 分钟），连续命中说明限制没解除；
+       * - **auth**：阶梯但基准是 30 分钟（30 分钟 → 6 小时）——等下去不会好，
+       *   但客户端可能已经换过 token，所以要复核；
+       * - **额度**：**平窗**。零余额每次重试都是同一句"积分不足"，阶梯只会把
+       *   刚充完钱的人挡在门外。
        */
-      const points = classifyUnavailable(code, message) === 'points'
       const stillBenched = previous?.until !== undefined && at < previous.until
-      const streak =
-        !points && isRateLimitFailure(code, message) ? (stillBenched ? (previous?.streak ?? 1) : 0) + 1 : 0
-      const window = points ? pointsCooldownMs() : streak === 0 ? base() : rateLimitCooldownMs(streak, base())
+      const sameKind = previous?.kind === kind
+      const stepped = kind === 'auth' || (kind === 'temporary' && isRateLimitFailure(code, message))
+      const streak = stepped ? (stillBenched && sameKind ? (previous?.streak ?? 1) : 0) + 1 : 0
+      const window =
+        kind === 'points'
+          ? pointsCooldownMs()
+          : kind === 'auth'
+            ? authRecheckCooldownMs(streak)
+            : streak === 0
+              ? base()
+              : rateLimitCooldownMs(streak, base())
       const until = at + window
-      const permanent = isPermanentFailure(code, message)
-      entries.set(id, { at, until, ...(streak === 0 ? {} : { streak }), code, permanent })
-      return permanent ? undefined : { cooldownMs: window, recoverAt: until }
+      entries.set(id, { at, until, ...(streak === 0 ? {} : { streak }), code, kind })
+      return { cooldownMs: window, recoverAt: until }
     },
 
     markHealthy(id) {
@@ -285,9 +336,8 @@ export function createDesktopBench(
     status(id) {
       const entry = entries.get(id)
       if (entry === undefined) return { benched: false, permanent: false }
-      if (entry.permanent) return { benched: true, permanent: true }
       const until = entry.until ?? entry.at
-      return { benched: now() < until, permanent: false, until }
+      return { benched: now() < until, permanent: entry.kind === 'auth', until }
     },
   }
 }
@@ -299,18 +349,21 @@ export type PoolPick =
       kind: 'none-healthy'
       accounts: StoredAccount[]
       /**
-       * 冷却中、但**可以**再试的账号（限流、额度）。
+       * 窗口内、等一会儿可能好的账号（限流、额度）。
        *
        * 以前没有这个划分，调用方在"全部不可用"时挑最久没失败的那个——于是
        * 401 的账号也会被拿去烧一次调用，用户看到的是"轮换又挑到了坏账号"。
        */
       recoverable: StoredAccount[]
-      /** 永久失效（登录态/密钥）的账号：再试一次必然是同一个错误。 */
+      /**
+       * 上次失败是 auth 类（登录态/密钥）的账号：窗口内不要去试，窗口到了会作为
+       * 复核候选（`pick()` 的第二级）。**不是**永不回来——见 `authRecheckCooldownMs`。
+       */
       permanent: StoredAccount[]
       /**
-       * 最早一个可恢复账号解禁的时刻（epoch ms）；没有可恢复账号时为 `null`。
+       * 最早一个账号可以再试的时刻（epoch ms，含 auth 复核）；一个都没有时为 `null`。
        *
-       * 调用方把它变成"最早 HH:MM 自动恢复"给用户，而不是再打一次上游。
+       * 调用方把它变成"最早 HH:MM 自动恢复 / 自动复核"给用户，而不是再打一次上游。
        */
       recoverAt: number | null
       healthy: number
@@ -365,14 +418,23 @@ export function createAccountPool(options: PoolOptions): AccountPool {
     const value = options.cooldownMs?.()
     return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : DEFAULT_POOL_COOLDOWN_MS
   }
-  const isPermanent = (account: StoredAccount): boolean =>
+  /** 上次失败是 auth 类（登录态/密钥）。文案据此分叉，不再等于"永不回来"。 */
+  const isAuthFailure = (account: StoredAccount): boolean =>
     account.unavailableAt !== undefined &&
     isPermanentFailure(account.unavailableCode, account.unavailableMessage)
+  /** 从来没失败过的账号：正常轮换只用这些，401 复核不会污染日常调用。 */
+  const isClean = (account: StoredAccount): boolean => account.unavailableAt === undefined
+  /** 窗口已经走完：限流恢复的、401 该复核的，都可以再试一次。 */
+  const isDue = (account: StoredAccount): boolean => now() >= benchUntil(account)
+  /**
+   * 池现在愿不愿意用它。
+   *
+   * auth 类**不再永假**：它有一个很长的复核窗口（见 `authRecheckCooldownMs`）。
+   * 窗口到了就返回 true，但 `pick()` 只有在没有干净账号时才走这一档。
+   */
   const isHealthy = (account: StoredAccount): boolean => {
     if (account.unavailableAt === undefined) return true
-    // 永久失效不看冷却：等到"可以再试"只会换来同一个 401。
-    if (isPermanent(account)) return false
-    return now() >= benchUntil(account)
+    return isDue(account)
   }
 
   /**
@@ -386,14 +448,18 @@ export function createAccountPool(options: PoolOptions): AccountPool {
     const failedAt = account.unavailableAt ?? now()
     if (account.unavailableUntil !== undefined) return account.unavailableUntil
     const base = cooldownMs()
-    // 旧记录（没有 `unavailableUntil`）也得按同一套窗口推：额度类不升级，
-    // 但窗口比普通失败长。
+    // 旧记录（没有 `unavailableUntil`）也得按同一套窗口推——auth 类尤其重要：
+    // 旧版本写下的 401 记录没有解禁时刻，如果不在这里补上复核窗口，它会被当成
+    // "一直不可用"，正是用户看到的"这个号再也不回来了"。
+    const kind = classifyUnavailable(account.unavailableCode, account.unavailableMessage)
     const window =
-      classifyUnavailable(account.unavailableCode, account.unavailableMessage) === 'points'
+      kind === 'points'
         ? pointsCooldownMs()
-        : account.unavailableCode === RATE_LIMIT_CODE
-          ? rateLimitCooldownMs(1, base)
-          : base
+        : kind === 'auth'
+          ? authRecheckCooldownMs(1) // 旧记录没有解禁时刻，按第一级（30 分钟）推
+          : account.unavailableCode === RATE_LIMIT_CODE
+            ? rateLimitCooldownMs(1, base)
+            : base
     return failedAt + window
   }
 
@@ -403,21 +469,32 @@ export function createAccountPool(options: PoolOptions): AccountPool {
       if (accounts.length === 0) {
         return { kind: 'empty', reason: '账号池里还没有账号，请先在账户页登录或导入。' }
       }
-      const healthy = accounts.filter(isHealthy)
-      if (healthy.length > 0) {
-        const index = Math.min(healthy.length - 1, Math.floor(random() * healthy.length))
-        return { kind: 'ok', account: healthy[index] as StoredAccount, healthy: healthy.length, total: accounts.length }
+      /*
+       * 两级挑选：
+       *
+       * 1. **干净账号**（从没失败过）——正常轮换只用这些；
+       * 2. 没有干净账号时，才用**窗口已走完**的账号复核一次：限流恢复的、401 该
+       *    验证的。这样"客户端已经换过 token"能自愈，而一个真死的账号也不会在
+       *    有别的号可用时被反复撞。
+       *
+       * 两级都空 → none-healthy，调用方按 `recoverable` / `permanent` 说清原因。
+       */
+      const clean = accounts.filter(isClean)
+      const due = accounts.filter((account) => !isClean(account) && isDue(account))
+      const pool = clean.length > 0 ? clean : due
+      if (pool.length > 0) {
+        const index = Math.min(pool.length - 1, Math.floor(random() * pool.length))
+        return { kind: 'ok', account: pool[index] as StoredAccount, healthy: pool.length, total: accounts.length }
       }
-      const recoverable = accounts.filter((account) => !isPermanent(account))
+      // 窗口内的账号：限流/额度是可"等"的，auth 是"要复核/重登"的，分开报。
+      const recoverable = accounts.filter((account) => !isAuthFailure(account))
       const recoverAt =
-        recoverable.length === 0
-          ? null
-          : Math.min(...recoverable.map((account) => benchUntil(account)))
+        accounts.length === 0 ? null : Math.min(...accounts.map((account) => benchUntil(account)))
       return {
         kind: 'none-healthy',
         accounts,
         recoverable,
-        permanent: accounts.filter(isPermanent),
+        permanent: accounts.filter(isAuthFailure),
         recoverAt,
         healthy: 0,
         total: accounts.length,

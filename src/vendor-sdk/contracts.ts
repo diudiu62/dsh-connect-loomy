@@ -324,8 +324,12 @@ export interface ChatDriver {
    * Optional: re-classify a suspicious terminal failure. Loomy probes
    * `/user/identity` here to turn "stream ended without finish_reason" into an
    * executable "session expired"; vendors without that evidence omit it.
+   *
+   * `accountId` 是这次调用实际花掉的那个账号（core 的池知道，驱动自己不知道）。
+   * 有了它，供应商就能顺带探一次"是不是没额度了"——上游把额度不足也报成
+   * 200 + envelope，pi-ai 只能看到空流，光看错误文案永远分不出来。
    */
-  explainAmbiguousFailure?(): Promise<LlmError | undefined>
+  explainAmbiguousFailure?(context?: { accountId?: string }): Promise<LlmError | undefined>
 }
 
 // ── Runtime ────────────────────────────────────────────────────────────────

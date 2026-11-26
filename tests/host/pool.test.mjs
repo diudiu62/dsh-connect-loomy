@@ -15,8 +15,11 @@ import {
   isPermanentFailure,
   DEFAULT_POOL_COOLDOWN_MS,
   DEFAULT_POINTS_COOLDOWN_MS,
+  DEFAULT_AUTH_RECHECK_MS,
+  AUTH_RECHECK_MAX_MS,
+  authRecheckCooldownMs,
   ZERO_POINTS_MESSAGE,
-  applyZeroPoints,
+  applyCreditRead,
   RATE_LIMIT_COOLDOWN_MAX_MS,
   rateLimitCooldownMs,
   isRiskControlLimit,
@@ -66,16 +69,18 @@ test('only failures that mean "skip this account" disqualify it', () => {
 
 
 /**
- * 401/密钥无效是**永久**失效：冷却结束也不该回到池里。
+ * 401/密钥无效：一段**很长的复核**窗口，而不是永久。
  *
- * 旧行为对两者一视同仁：十分钟后 401 的账号重新变成"健康"，被挑中、失败、
- * 再冷却——用户看到的是"有问题的账号还会被轮换到"，代价是每次一次必然失败的调用。
+ * 早先的实现把它当"永不回来"——等十分钟肯定好不了，反复重试只白烧调用。但"永久"
+ * 的另一面是：桌面客户端自己换过 token、多设备互踢结束、网关撤销了误判之后，插件
+ * 永远不会再试一次，用户只能重新登录一个其实已经好的账号。所以现在：30 分钟起、
+ * 六小时封顶，到点后**只在没有干净账号时**才被挑中复核一次。
  *
- * 限流这一侧走**指数阶梯**（2026-11-23 小浣熊 `200108` 的证据）：窗口在失败那刻
- * 定死并随记录持久化（`unavailableUntil`），连续命中翻倍、封顶六小时。存储层
- * 的推导（连续命中 → 窗口升级）在 accounts 测试里钉；这里钉池子的判断。
+ * 限流那侧仍是**指数阶梯**（2026-11-23 小浣熊 `200108` 的证据）：窗口在失败那刻
+ * 定死并随记录持久化（`unavailableUntil`）。存储层的推导在 accounts 侧钉；这里钉
+ * 池子的判断。
  */
-test('an auth failure never comes back, while a rate limit waits out its pinned window', async () => {
+test('an auth failure waits out its recheck window and is only retried when nothing clean is left', async () => {
   const HOUR = 60 * 60 * 1000
   const t0 = 1_700_000_000_000
   const rows = [
@@ -101,16 +106,29 @@ test('an auth failure never comes back, while a rate limit waits out its pinned 
     assert.equal(pick.kind, 'ok')
     picked.push(pick.account.id)
   }
-  assert.ok(!picked.includes('dead'), `401 账号不该被挑中：${picked.join(',')}`)
-  assert.ok(!picked.includes('limited'), `阶梯窗口内的限流账号不该被挑中：${picked.join(',')}`)
+  assert.equal(picked.every((id) => id === 'ok'), true, `有干净账号时只用它：${picked.join(',')}`)
   const state = await pool.state()
   const dead = state.entries.find((entry) => entry.id === 'dead')
-  assert.equal(dead.unavailable, true, '永久失效即使过了冷却也算被跳过')
-  assert.equal(dead.kind, 'auth')
+  assert.equal(dead.unavailable, false, '复核窗口（30 分钟）已到：池认为它可以再试')
   assert.equal(state.entries.find((entry) => entry.id === 'limited').unavailable, true)
   assert.equal(state.entries.find((entry) => entry.id === 'legacy').unavailable, false, '旧记录退回基础窗口')
 
-  // 三小时：窗口早已走完，账号回到池里。
+  // 只剩 401 账号：窗口到了就拿来复核一次，而不是直接报"全部不可用"。
+  const onlyDead = {
+    ...accounts,
+    list: async () => [rows[0]],
+  }
+  const recheck = await createAccountPool({ accounts: onlyDead, now: () => t0 + HOUR, random: () => 0 }).pick()
+  assert.equal(recheck.kind, 'ok')
+  assert.equal(recheck.account.id, 'dead', '没有干净账号时，401 会作为复核候选')
+
+  // 窗口内：连复核都不做，直接报"登录已失效 + 最早复核时刻"。
+  const early = await createAccountPool({ accounts: onlyDead, now: () => t0 + 60_000, random: () => 0 }).pick()
+  assert.equal(early.kind, 'none-healthy')
+  assert.deepEqual(early.permanent.map((row) => row.id), ['dead'])
+  assert.equal(early.recoverAt, t0 + DEFAULT_AUTH_RECHECK_MS)
+
+  // 三小时：限流窗口也早已走完。
   const later = createAccountPool({ accounts, now: () => t0 + 3 * HOUR, random: () => 0 })
   assert.equal((await later.state()).entries.find((entry) => entry.id === 'limited').unavailable, false)
 })
@@ -191,10 +209,15 @@ test('the persisted bench window pins recovery; a healthy call resets it', async
     await store.markHealthy(id2)
     const fresh = await store.markUnavailable(id2, 'RATE_LIMIT', '429 after recovery')
     assert.equal(fresh.cooldownMs, DEFAULT_POOL_COOLDOWN_MS, '成功之后档位清零')
-    // 普通失败不升级：窗口退回基础值，并清掉限流的解禁时刻。
-    const ordinary = await store.markUnavailable(id, 'AUTH', 'authorization_verify_error')
-    assert.equal(ordinary.cooldownMs, DEFAULT_POOL_COOLDOWN_MS)
-    assert.equal((await store.find(id)).unavailableUntil, undefined)
+    // 401 走**复核**窗口：比基础窗口长得多，且同样落盘（重启不忘）。
+    const auth = await store.markUnavailable(id, 'AUTH', 'authorization_verify_error')
+    assert.equal(auth.cooldownMs, DEFAULT_AUTH_RECHECK_MS, '401 不共用基础窗口')
+    assert.equal((await store.find(id)).unavailableUntil, auth.recoverAt, '复核时刻必须落盘')
+    assert.equal((await store.find(id)).unavailableStreak, 1)
+    // 窗口内再次 401：阶梯升一级（60 分钟），封顶六小时。
+    const again = await store.markUnavailable(id, 'AUTH', 'authorization_verify_error')
+    assert.equal(again.cooldownMs, 2 * DEFAULT_AUTH_RECHECK_MS)
+    assert.equal(authRecheckCooldownMs(99), AUTH_RECHECK_MAX_MS)
     // 成功清空全部失败状态。
     await store.markHealthy(id)
     assert.equal((await store.find(id)).unavailableAt, undefined)
@@ -248,12 +271,13 @@ test('the shared desktop bench pins windows, escalates rate limits and resets on
   const second = bench.markUnavailable('desktop', 'RATE_LIMIT', '429 again')
   assert.equal(second?.cooldownMs, 2 * DEFAULT_POOL_COOLDOWN_MS)
 
-  // 普通失败不升级：窗口回基础值。
+  // 401：一段长复核窗口（30 分钟），照样有"最早几点能再试"。
   clock += 60_000
-  const ordinary = bench.markUnavailable('desktop', 'AUTH', 'authorization_verify_error')
-  assert.equal(ordinary, undefined, '永久失效没有恢复时间')
-  assert.equal(bench.status('desktop').permanent, true)
+  const auth = bench.markUnavailable('desktop', 'AUTH', 'authorization_verify_error')
+  assert.equal(auth?.cooldownMs, DEFAULT_AUTH_RECHECK_MS, '401 不共用基础窗口')
+  assert.equal(bench.status('desktop').permanent, true, '文案仍要引导重新登录')
   assert.equal(bench.status('desktop').benched, true)
+  assert.equal(bench.status('desktop').until, clock + DEFAULT_AUTH_RECHECK_MS)
 
   // 成功清空。
   bench.markHealthy('desktop')
@@ -324,7 +348,7 @@ test('零余额就暂停，余额回来立刻解除，读不到时不动池', as
   }
 
   // 余额桶被限流：`fields` 是空的（`partial: 'balance_unavailable'`），不是 0。
-  applyZeroPoints(
+  applyCreditRead(
     { fields: {}, fetchedAt: now, partial: 'balance_unavailable' },
     { id: 'b', material: 'y', origin: 'plugin' },
     driver,
@@ -333,21 +357,40 @@ test('零余额就暂停，余额回来立刻解除，读不到时不动池', as
   assert.deepEqual(calls, [], '读不到余额不能当成没钱')
 
   // 读到 0 → 暂停。
-  applyZeroPoints({ fields: { available: 0 }, fetchedAt: now }, { id: 'c', material: 'z', origin: 'plugin' }, driver)
+  applyCreditRead({ fields: { available: 0 }, fetchedAt: now }, { id: 'c', material: 'z', origin: 'plugin' }, driver)
   await flush()
   assert.deepEqual(calls, [{ op: 'bench', id: 'c', code: NO_POINTS_CODE, message: ZERO_POINTS_MESSAGE }])
   calls.length = 0
 
   // 充值 / 每日额度刷新后读到正数 → 立刻解除。
-  applyZeroPoints({ fields: { available: 12 }, fetchedAt: now }, benched, driver)
+  applyCreditRead({ fields: { available: 12 }, fetchedAt: now }, benched, driver)
   await flush()
   assert.deepEqual(calls, [{ op: 'healthy', id: 'a' }])
   calls.length = 0
 
   // 本来就健康的账号读到正数：不写账号表（每次读余额都写一次是没必要的落盘）。
-  applyZeroPoints({ fields: { available: 12 }, fetchedAt: now }, { id: 'd', material: 'w', origin: 'plugin' }, driver)
+  applyCreditRead({ fields: { available: 12 }, fetchedAt: now }, { id: 'd', material: 'w', origin: 'plugin' }, driver)
   await flush()
   assert.deepEqual(calls, [])
+
+  /*
+   * 401 的恢复信号：读余额成功 = 这个 token 刚刚通过了鉴权。
+   *
+   * 即使余额桶被限流（`fields` 为空、只有明细），也证明 token 是活的——所以不看
+   * `available`，任何一次成功读取都解除 auth 暂停。这比等复核窗口更早，也是
+   * "客户端已经自己换过 token"能自愈的那条路。
+   */
+  const authBenched = {
+    id: 'e',
+    material: 'v',
+    origin: 'plugin',
+    unavailableAt: now,
+    unavailableCode: 'AUTH',
+    unavailableMessage: 'authorization_verify_error',
+  }
+  applyCreditRead({ fields: {}, fetchedAt: now, partial: 'balance_unavailable' }, authBenched, driver)
+  await flush()
+  assert.deepEqual(calls, [{ op: 'healthy', id: 'e' }], '读通一次就解除 401 暂停')
 })
 
 test('旧额度记录（没有落盘 until）也按额度窗口推最早恢复时间', async () => {

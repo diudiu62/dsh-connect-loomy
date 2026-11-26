@@ -48,8 +48,9 @@ import {
   type AccountsStore,
 } from '../../core/accounts.js'
 import { createCatalogStore } from '../../core/catalog.js'
-import { applyZeroPoints, createCreditsStore } from '../../core/credits.js'
+import { applyCreditRead, createCreditsStore } from '../../core/credits.js'
 import {
+  NO_POINTS_CODE,
   POOL_COOLING_CODE,
   createAccountPool,
   createDesktopBench,
@@ -323,9 +324,9 @@ export function createLoomyModule(options: LoomyModuleOptions = {}): VendorModul
         loadForAccount: async (account) => readCredits({ session: account.material, sourcePath: `accounts.json#${account.id}` }),
         /*
          * 读余额是唯一能知道"这个账号已经没钱了"的时刻（零余额不是错误，是关于
-         * 账号的事实）。规则与另一家共用：见 `core/credits.ts#applyZeroPoints`。
+         * 账号的事实）。规则与另一家共用：见 `core/credits.ts#applyCreditRead`。
          */
-        onRead: (view, account) => applyZeroPoints(view, account, store),
+        onRead: (view, account) => applyCreditRead(view, account, store),
       })
 
       // ── 登录（插件自带短信登录） ────────────────────────────────────────
@@ -432,26 +433,71 @@ export function createLoomyModule(options: LoomyModuleOptions = {}): VendorModul
         toModel: (model, context) => toPiModel(model, context.baseUrl, context.route),
         prepareHeaders: (request, headers) => prepareLoomyHeaders(request, headers, loomyVersion()),
         /**
-         * 把"看起来像截断"的终止失败升级成可执行的"登录态失效"。
+         * 把"看起来像截断"的终止失败升级成可执行的原因。
          *
          * 上游把失败报成 HTTP 200 + 业务码，pi-ai 只看得到"没有 finish_reason"，
          * 于是归类成可重试的 TRANSPORT —— 与真正的截断无法区分。只有在这种情况
-         * （无任何输出、outputTokens=0）才值得花一次 `/user/identity` 探测。
+         * （无任何输出、outputTokens=0）才值得花一次探测，顺序是：
+         *
+         * 1. `/user/identity`：登录态真的失效了？→ `MISSING_CREDENTIAL`；
+         * 2. `/points/records`：**额度用完**也会长成这样 → `no_points`。
+         *
+         * 第 2 步以前没有，于是"积分不足"的账号一直显示为一次可重试的传输错误：
+         * 它不会被暂停、抽屉里也没有徽标，用户只会看到同一句话反复出现。
          */
-        async explainAmbiguousFailure() {
+        async explainAmbiguousFailure(context) {
+          /*
+           * 先确定"这次花的是谁的 session"：桌面身份现读 `auth.json`，插件账号用
+           * 落盘的 material。旧实现只读桌面身份——于是插件账号的空流永远不会被
+           * 探测，用户看到的就是同一句可重试的传输错误。
+           */
+          const accountId = context?.accountId
+          let session: string | undefined
           try {
-            const snapshot = await auth.read()
-            if (!snapshot.found || snapshot.session === undefined) return undefined
-            const verdict = await precheck(snapshot.session, { force: true })
-            if (!verdict.definite) return undefined
-            return new LlmError(
-              verdict.message ?? `本机 Loomy 登录态已失效（${snapshot.sourcePath}），请在 Loomy 客户端重新登录后重试。`,
-              'MISSING_CREDENTIAL',
-            )
+            if (accountId === undefined || accountId === DESKTOP_ACCOUNT_ID) {
+              session = (await auth.read()).session
+            } else {
+              session = (await store.find(accountId))?.material
+            }
           } catch (error) {
-            deps.logger.warn('dsh-connect-desktop: 强制登录态探测失败', error)
+            deps.logger.warn('dsh-connect-desktop: 模糊失败定位账号失败', error)
             return undefined
           }
+          if (session === undefined) return undefined
+
+          try {
+            const verdict = await precheck(session, { force: true })
+            if (verdict.definite) {
+              return new LlmError(
+                verdict.message ?? '本机 Loomy 登录态已失效，请在 Loomy 客户端重新登录后重试。',
+                'MISSING_CREDENTIAL',
+              )
+            }
+          } catch (error) {
+            deps.logger.warn('dsh-connect-desktop: 强制登录态探测失败', error)
+          }
+
+          /*
+           * 第二步：这次调用花的账号还有额度吗？
+           *
+           * **额度用完也长成空流**（HTTP 200 + envelope 业务码，pi-ai 只看到"没有
+           * finish_reason"）。以前这一步不存在，于是"积分不足"的账号一直显示为一次
+           * 可重试的传输错误：不暂停、没徽标，用户只会看到同一句话反复出现。
+           * 余额读失败时保持原样（返回 `undefined`，仍按 TRANSPORT 可重试）。
+           */
+          try {
+            const view = await readCredits({ session, sourcePath: 'explain-ambiguous-failure' })
+            const available = view.fields['available']
+            if (available !== undefined && available <= 0) {
+              return new LlmError(
+                '该账号积分不足（可用余额为 0），已暂停参与轮换；充值或每日额度刷新后会自动回来。',
+                NO_POINTS_CODE,
+              )
+            }
+          } catch (error) {
+            deps.logger.warn('dsh-connect-desktop: 额度探测失败，保持原分类', error)
+          }
+          return undefined
         },
       }
 
@@ -523,7 +569,8 @@ export function createLoomyModule(options: LoomyModuleOptions = {}): VendorModul
         if (bench.benched) {
           throw new LlmError(
             bench.permanent
-              ? 'Loomy 桌面端登录态已失效（上游 401/会话过期），请打开 Loomy 客户端重新登录后点「重新检测」。'
+              ? 'Loomy 桌面端登录态已失效（上游 401/会话过期），请打开 Loomy 客户端重新登录后点「重新检测」。' +
+                (bench.until === undefined ? '' : `客户端若已自动换过 token，插件会在最早 ${formatDateTime(bench.until)} 复核一次。`)
               : `Loomy 桌面端登录态在冷却中${bench.until === undefined ? '' : `（最早 ${formatDateTime(bench.until)} 自动恢复）`}，` +
                 '已停止调用以免加深上游限流。',
             bench.permanent ? 'MISSING_CREDENTIAL' : POOL_COOLING_CODE,
@@ -638,7 +685,9 @@ export function createLoomyModule(options: LoomyModuleOptions = {}): VendorModul
                 cooling
                   ? `Loomy 的 ${stored.length} 个账号都在限流/额度冷却中，已停止调用，避免加深上游限制。` +
                     `最早 ${formatDateTime(pick.kind === 'none-healthy' ? (pick.recoverAt ?? 0) : 0)} 自动恢复。原因——${benchedSummary()}。${adoptHint}`
-                  : `Loomy 的 ${stored.length} 个账号当前都不可用，已停止调用，避免用坏账号继续失败。原因——${benchedSummary()}。请重新登录相应账号，或在账号抽屉里点「刷新」重试。`,
+                  : `Loomy 的 ${stored.length} 个账号当前都不可用，已停止调用，避免用坏账号继续失败。原因——${benchedSummary()}。` +
+                    `登录已失效的账号会在最早 ${formatDateTime(pick.kind === 'none-healthy' ? (pick.recoverAt ?? 0) : 0)} 自动复核一次，` +
+                    `也可以现在重新登录，或在账号抽屉里点「刷新」重试。`,
                 cooling ? POOL_COOLING_CODE : 'MISSING_CREDENTIAL',
               )
             }

@@ -44,6 +44,21 @@ import type {
 import { createConcurrencyGate, type ConcurrencyGate } from './gate.js'
 import { disqualifiesAccount, disqualifiesFailureCode } from './pool.js'
 
+/**
+ * 这次失败是不是"什么都没说清"的不透明 4xx。
+ *
+ * 网关吞掉 body 时，SDK 只能给出 `400 status code (no body)`——既没有业务码也没有
+ * 文案，任何关键词判定都会落空。这种失败值得让供应商去探一次余额（见
+ * `explainAmbiguousFailure`）；有明确文案的失败**不**在这里，避免多打上游。
+ */
+export function isOpaqueFailure(code: string | undefined, message: string | undefined): boolean {
+  if (message === undefined) return false
+  if (!/\b(400|402|403|409)\b|no body|status code/iu.test(message)) return false
+  // 已经被识别成限流/鉴权的失败不在其列：它们的结论已经明确。
+  if (code === 'RATE_LIMIT' || code === 'AUTH' || code === 'MISSING_CREDENTIAL') return false
+  return true
+}
+
 /** No per-token pricing is knowable for a points-billed subscription. */
 const NO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const
 
@@ -311,7 +326,9 @@ class PoolAdapter extends PiAiAdapter {
             outputTokens === 0 &&
             this.options.explainAmbiguousFailure !== undefined
           ) {
-            const upgraded = await this.options.explainAmbiguousFailure()
+            const upgraded = await this.options.explainAmbiguousFailure(
+              context?.accountId === undefined ? {} : { accountId: context.accountId },
+            )
             if (upgraded !== undefined) throw upgraded
           }
         }
@@ -333,26 +350,48 @@ class PoolAdapter extends PiAiAdapter {
       }
     } catch (error) {
       const id = context?.accountId
+      let resolved = error
       if (id !== undefined) {
         const message = error instanceof Error ? error.message : String(error)
         const carried = (error as { code?: unknown } | null)?.code
-        const code =
+        let code =
           error instanceof LlmError
             ? error.code
             : typeof carried === 'string' && carried.length > 0
               ? carried
               : 'CALL_FAILED'
+        let benchMessage = message
         // The code is authoritative: MISSING_CREDENTIAL means "this account
         // cannot work", whatever wording the message happens to carry.
-        if (
+        let disqualified =
           code === 'MISSING_CREDENTIAL' ||
           disqualifiesFailureCode(code) ||
           disqualifiesAccount(message, this.options.extraPatterns)
-        ) {
-          await this.options.pool?.markUnavailable(id, code, message).catch(() => undefined)
+
+        /*
+         * 不透明的 4xx（`400 status code (no body)`）没有任何可识别文案，但它
+         * 可能正是"额度不足"——网关把 body 吞了。只有这一种失败值得花一次探测：
+         * 供应商去读一次余额，读到 0 就升级成额度类失败。
+         *
+         * 以前这里直接放弃：账号既不暂停也没有徽标，用户反复看到同一句话。
+         */
+        if (!disqualified && this.options.explainAmbiguousFailure !== undefined && isOpaqueFailure(code, message)) {
+          const upgraded = await this.options
+            .explainAmbiguousFailure(context?.accountId === undefined ? {} : { accountId: context.accountId })
+            .catch(() => undefined)
+          if (upgraded !== undefined) {
+            resolved = upgraded
+            code = upgraded.code
+            benchMessage = upgraded.message
+            disqualified = true
+          }
+        }
+
+        if (disqualified) {
+          await this.options.pool?.markUnavailable(id, code, benchMessage).catch(() => undefined)
         }
       }
-      throw this.explainAttachmentFailure(error)
+      throw this.explainAttachmentFailure(resolved)
     } finally {
       // 无论成功、失败还是中止，都把并发闸门的槽位还回去；没有槽位（未取号、
       // 未设闸）就是空操作。

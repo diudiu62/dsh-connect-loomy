@@ -151,6 +151,7 @@ export const ACME_DESCRIPTOR: VendorDescriptor = {
 | 账号存储（slot 路由 / 单路由、去重、健康标记、导出导入） | `core/accounts.ts#createAccountsStore` |
 | 目录缓存 + 选择 + 能力覆盖 + 落盘 | `core/catalog.ts#createCatalogStore` |
 | 积分缓存 + 单飞 + 逐账号合并 | `core/credits.ts#createCreditsStore` |
+| 空流 / 不透明 4xx 的额度探测 | `ChatDriver#explainAmbiguousFailure`（core 在 `core/provider.ts#isOpaqueFailure` 为真时调用，context 带 `accountId`） |
 | 零余额暂停 / 余额回来解除（`onRead` 里必须接这条） | `core/credits.ts#applyZeroPoints` |
 | 池挑选 + 冷却 + 失败分类 | `core/pool.ts#createAccountPool` |
 | 候选文件读取 + TTL + 过期判定 + 诊断报告 | `core/credential.ts#createCredentialDriver` |
@@ -174,6 +175,8 @@ async resolveCredential(route: string) {
 签出时抛 `new LlmError(message, 'MISSING_CREDENTIAL')`，message 要可执行（"请打开 X 客户端登录后重试"），不要写"未知错误"。
 
 **全池被禁时的行为是契约的一部分**：轮换开启、所有账号都在冷却里时，返回"最早几点自动恢复"的可读错误（`pool.pick()` 的 `none-healthy` 结果带 `recoverAt`），**不要**挑一个被禁账号硬试——2026-11-23 小浣熊 8 个账号连环吃账号级风控 `200108`，诱因之一就是全池冷却还继续发（见 `docs/raccoon-upstream.md` §10）。错误 code 用 `POOL_COOLING`（`core/pool.ts`），**不要**用 `MISSING_CREDENTIAL`：冷却时用户是已登录的，选择器分组和卡片都该保持可见，code 与可见性不能互相矛盾。
+
+**401 / 密钥失效不是永久禁用**：`core/pool.ts` 给它一条长复核阶梯（30 分钟 → 6 小时），到点后**只在没有干净账号时**作为复核候选被挑一次；一次成功的余额读取也会直接解除它（token 有效性已被证明，见 `core/credits.ts#applyCreditRead`）。所以文案要写「会在 HH:MM 自动复核，也可以现在重新登录」，不要写「已永久失效」。
 
 此外 `resolveCredential` 可以返回 `deviceId`（该账号自己的设备标识）：`prepareHeaders` 的第三个参数会原样收到，供逐账号设备头使用。
 

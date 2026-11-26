@@ -197,12 +197,23 @@ Press **Refresh** in the drawer; otherwise the host answers from a 60-second cac
 **Points show as unavailable?**
 That account's sign-in expired. Sign in again — the other accounts are unaffected.
 
+**An account sits at "sign-in expired" and never comes back?**
+It is not banned: after **30 minutes** (doubling to 6 hours on repeated failures) the pool
+retries it once — and only when every other account is unusable. If the desktop client has
+already rotated its token, pressing ↻ in the drawer (or waiting for that recheck) puts it back
+into rotation, so you do not have to sign in again to an account that is actually fine.
+
 **What happens to an account that runs out of points?**
 The moment a read reports `available` at 0, that account leaves the rotation (the drawer marks it
 "out of points") so it is never picked for a call that is guaranteed to fail. Once you top up or the
 daily allowance resets, the next balance read puts it back — no need to wait out a cooldown. Only a
 number that was actually **read** counts: when the balance endpoint itself is rate limited there is no
 number, and the account is left alone rather than benched for "maybe empty".
+
+When the upstream reports "out of points" as an **empty HTTP 200 stream** or a **body-less 4xx**, the
+plugin does not guess from the wording: it probes the balance of the account that actually paid for that
+call, and marks "out of points" only when the number really is 0. Accounts that used to show nothing at
+all in the drawer now carry the badge.
 
 **The whole diagnostics tab says "unavailable"?**
 That client declares no diagnostics, or the running host predates this client build. Restart DSH.

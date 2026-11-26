@@ -340,12 +340,13 @@ export function createVendorSurface(options: SurfaceOptions): VendorSurface {
         const label = account.label ?? account.phone
         const route = accounts.routeOf(account)
         /*
-         * 已经确认登录态失效的账号不再去问上游。
+         * 复核窗口**内**的 401 账号不再去问上游。
          *
-         * 它们每一轮都会返回同一个 401（这是"等一会儿也不会好"的定义），所以
-         * 每次打开抽屉都白打一次请求、还会让 10 个账号的读取慢上一档。直接把它
-         * 已知的失败当作这一行的读数交出去：界面上的 `—` 与原因一字不差，只是
-         * 省掉了必然失败的那次往返。
+         * 窗口内它每一轮都会返回同一个 401，白打一次请求还会拖慢整批读取；直接把
+         * 已知的失败当作这一行的读数交出去，界面上的 `—` 与原因一字不差。
+         *
+         * 窗口一到 `isBenched` 就变 false，这里不再跳过——那次真实读取本身就是
+         * **复核**：读通即证明 token 有效，`applyCreditRead` 会立刻解除暂停。
          */
         read.push({
           account,

@@ -20,6 +20,7 @@ import {
   createDocument,
   createRaccoonModule,
 } from '../../lib/index.js'
+import { jsonResponse } from './helpers.mjs'
 
 const RATE_LIMIT_BODY =
   '429: {"code":200108,"message":"系统检测到当前账号存在异常调用，模型调用功能已暂时受限。","type":"rate_limit_error"}'
@@ -202,6 +203,47 @@ test('a locked account that ran out of points is paused, not spent', async () =>
       assert.doesNotMatch(error.message, /重新登录/u, '额度不足不该引导去重新登录')
       return true
     })
+  } finally {
+    if (saved.auth === undefined) delete process.env['RACCOON_AUTH_FILE']
+    else process.env['RACCOON_AUTH_FILE'] = saved.auth
+    if (saved.device === undefined) delete process.env['RACCOON_DEVICE_ID_FILE']
+    else process.env['RACCOON_DEVICE_ID_FILE'] = saved.device
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+/**
+ * 没有 body 的 4xx 也要能判成"额度不足"。
+ *
+ * 网关会吞掉 body（`400 status code (no body)`），这种 message 里没有任何可识别
+ * 文案：池不会暂停账号，抽屉里没有徽标，用户只会看到同一句话反复出现。唯一的
+ * 事实来源是余额接口本身——所以这里探一次：可用为 0 就按额度类暂停。
+ */
+test('a body-less 4xx is resolved by probing the balance', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'raccoon-bodyless-'))
+  const saved = {
+    auth: process.env['RACCOON_AUTH_FILE'],
+    device: process.env['RACCOON_DEVICE_ID_FILE'],
+  }
+  process.env['RACCOON_AUTH_FILE'] = join(dir, 'no-auth.json')
+  process.env['RACCOON_DEVICE_ID_FILE'] = join(dir, 'no-device.json')
+  const original = globalThis.fetch
+  const balance = (available) =>
+    jsonResponse({ code: 0, message: 'success', data: { available_points: available, daily_points: 0, balance_points: available } })
+  globalThis.fetch = async (input) => balance(0)
+  t.after(() => {
+    globalThis.fetch = original
+  })
+  try {
+    const runtime = createRaccoonModule().create(fakeDeps(dir))
+    const added = await runtime.accounts.add({ kind: 'credentials', material: 'token-zero', label: 'zero' })
+    const upgraded = await runtime.chat.explainAmbiguousFailure({ accountId: added.id })
+    assert.equal(upgraded?.code, NO_POINTS_CODE, '零余额的 4xx 要升级成额度类失败')
+
+    // 还有额度：不改写结论（真正的 400 参数错误仍按原分类）。
+    globalThis.fetch = async () => balance(4_096)
+    const healthy = await runtime.chat.explainAmbiguousFailure({ accountId: added.id })
+    assert.equal(healthy, undefined)
   } finally {
     if (saved.auth === undefined) delete process.env['RACCOON_AUTH_FILE']
     else process.env['RACCOON_AUTH_FILE'] = saved.auth

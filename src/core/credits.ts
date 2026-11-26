@@ -18,26 +18,40 @@ import { createMemo } from './ttl.js'
 export const ZERO_POINTS_MESSAGE = '积分不足（可用余额为 0），暂不参与轮换'
 
 /**
- * 读到余额之后该不该动池：零余额 → 暂停；余额回来 → 解除暂停。
+ * 一次**成功**的余额读取之后，该不该动池。
  *
- * 两条边界，都是踩过的坑：
+ * 三件事，都是踩过的坑：
  *
- * 1. **`available` 缺席不等于 0。** Raccoon 的余额接口被限流时，`readCreditsView`
+ * 1. **读到了 = token 有效 → 解除 auth 暂停。** 这是 401 账号最准的恢复信号，比
+ *    "等复核窗口"更早：桌面客户端自己换了 token、多设备互踢结束、网关撤销误判，
+ *    都会在下次读余额时体现出来。插件账号的 material 不会自己更新，但桌面身份
+ *    （`auth.json`）会——不在这里解除，用户就只能重新登录一个其实已经好的号。
+ * 2. **`available` 缺席不等于 0。** Raccoon 的余额接口被限流时，`readCreditsView`
  *    会给出"只有明细、没有余额桶"的视图（`partial: 'balance_unavailable'`）。
  *    把"读不到"当成"没钱"，会把一个完全健康的账号踢出轮换，用户在抽屉里只会
- *    看到"轮换已跳过"，而那正是他没法修的那件事。所以这里只认**读到的数字**。
- * 2. **解除必须在这里做。** 被暂停的账号永远不会被挑中去调用，于是
+ *    看到"轮换已跳过"，而那正是他没法修的那件事。所以零余额判定只认**读到的数字**。
+ * 3. **额度解除也必须在这里做。** 被暂停的账号永远不会被挑中去调用，于是
  *    `markHealthy` 没有别的调用点——不在这里解除，用户充值之后仍要坐等一个整窗口。
- *    这也是 `points` 用平窗（而不是永久禁用）的底气：真正的恢复信号是余额。
  */
-export function applyZeroPoints(
+export function applyCreditRead(
   view: CreditsView,
   account: StoredAccount | undefined,
   driver: Pick<AccountDriver, 'markUnavailable' | 'markHealthy'>,
 ): void {
   if (account === undefined) return
+
+  // 1. 鉴权已通过：把 401 暂停解除（额度判定另算，见下）。
+  if (
+    account.unavailableAt !== undefined &&
+    classifyUnavailable(account.unavailableCode, account.unavailableMessage) === 'auth'
+  ) {
+    void driver.markHealthy(account.id).catch(() => undefined)
+  }
+
+  // 2. 读不到数字：可能是余额桶被限流，不是没钱。
   const available = view.fields['available']
   if (available === undefined || !Number.isFinite(available)) return
+
   if (available > 0) {
     // 充值 / 每日额度刷新：解除额度暂停，不必等冷却窗口走完。
     const benchedForPoints =
@@ -67,7 +81,7 @@ export interface CreditsDriverOptions {
   /**
    * 读到成功的余额之后调用，用来做"零余额就暂停"的决定。
    *
-   * 供应商应该直接转给 {@link applyZeroPoints}：那条规则（读不到 ≠ 没钱、
+   * 供应商应该直接转给 {@link applyCreditRead}：那条规则（读不到 ≠ 没钱、
    * 余额回来就解除暂停）必须两边一字不差，复制一份迟早在两家之间漂移。
    */
   onRead?: (view: CreditsView, account?: StoredAccount) => void

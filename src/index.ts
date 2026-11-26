@@ -380,7 +380,7 @@ export { describeVendorConfig } from './core/config-fields.js'
 export { createAccountsStore, DESKTOP_ACCOUNT_ID } from './core/accounts.js'
 export { createCatalogStore, applyVisionOverrides } from './core/catalog.js'
 export {
-  applyZeroPoints,
+  applyCreditRead,
   createCreditsStore,
   isThrottleFailure,
   mergeCredits,
@@ -397,9 +397,12 @@ export {
   isRateLimitFailure,
   createDesktopBench,
   rateLimitCooldownMs,
+  authRecheckCooldownMs,
   pointsCooldownMs,
   DEFAULT_POOL_COOLDOWN_MS,
   DEFAULT_POINTS_COOLDOWN_MS,
+  DEFAULT_AUTH_RECHECK_MS,
+  AUTH_RECHECK_MAX_MS,
   RATE_LIMIT_COOLDOWN_MAX_MS,
   RATE_LIMIT_COOLDOWN_STEPS,
   RATE_LIMIT_CODE,
@@ -417,6 +420,7 @@ export { createMemo } from './core/ttl.js'
 export {
   chunkHasContent,
   createChatRuntime,
+  isOpaqueFailure,
   MISSING_ATTACHMENT_SERVICE_MESSAGE,
   DEFAULT_ACCOUNT_CONCURRENCY,
 } from './core/provider.js'

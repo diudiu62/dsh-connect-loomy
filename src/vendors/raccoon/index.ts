@@ -27,6 +27,7 @@ import type {
   AccountDriver,
   CredentialCandidate,
   CredentialDriver,
+  ChatDriver,
   CredentialIdentity,
   CredentialState,
   LoginDriver,
@@ -40,6 +41,7 @@ import type {
 } from '../../vendor-sdk/contracts.js'
 import type { AuthLoginView, AuthLogoutView, AuthSendCodeView, AuthStateView } from '../../shared/views.js'
 import {
+  NO_POINTS_CODE,
   POOL_COOLING_CODE,
   classifyUnavailable,
   createAccountPool,
@@ -55,7 +57,7 @@ import {
   type DesktopIdentity,
 } from '../../core/accounts.js'
 import { createCatalogStore } from '../../core/catalog.js'
-import { applyZeroPoints, createCreditsStore } from '../../core/credits.js'
+import { applyCreditRead, createCreditsStore } from '../../core/credits.js'
 import { createVendorPreferences } from '../../core/preferences.js'
 import { vendorStateStore } from '../../core/state.js'
 import {
@@ -634,11 +636,15 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
         if (account === undefined || !pool.isBenched(account)) return picked
         const kind = classifyUnavailable(account.unavailableCode, account.unavailableMessage)
         if (kind === 'auth') {
+          const when =
+            account.unavailableUntil === undefined
+              ? ''
+              : `插件会在最早 ${formatDateTime(account.unavailableUntil)} 复核一次（客户端换过 token 就会自愈）。`
           return {
             kind: 'missing',
             problem:
               `当前锁定的小浣熊账号登录态已失效（${account.label ?? account.phone ?? account.id}），` +
-              `请重新登录后再试，或在账户页换一个账号。`,
+              `请重新登录后再试，或在账户页换一个账号。${when}`,
             candidates: authCandidateStates(),
           }
         }
@@ -693,7 +699,8 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
               kind: 'missing',
               problem:
                 `账号池里的 ${pick.permanent.length} 个小浣熊账号登录态都已失效（401/密钥无效）。` +
-                `请在「商汤小浣熊」客户端里重新登录，然后在账户页重新添加/导入这个账号。`,
+                `请在「商汤小浣熊」客户端里重新登录，然后在账户页重新添加/导入这个账号。` +
+                (pick.recoverAt === null ? '' : `未重新登录时，插件会在最早 ${formatDateTime(pick.recoverAt)} 自动复核一次。`),
               candidates: authCandidateStates(),
             }
           }
@@ -1023,7 +1030,7 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
         ttlMs: () => numberSetting('creditsTtlMs'),
         now,
         /*
-         * 零余额就暂停这个账号——与 Loomy 同一条规则（`core/credits.ts#applyZeroPoints`）。
+         * 零余额就暂停这个账号——与 Loomy 同一条规则（`core/credits.ts#applyCreditRead`）。
          *
          * 这条钩子以前**没接**：小浣熊的零余额账号只能等真正打一次聊天、被上游
          * 回一句 `积分不足` 才进冷却，等于每次都先烧掉一次失败调用。余额桶读数
@@ -1032,7 +1039,7 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
          * 余额桶被限流（`partial: 'balance_unavailable'`）时 `fields` 是空的，
          * helper 会原样跳过——"读不到"不是"没钱"。
          */
-        onRead: (view, account) => applyZeroPoints(view, account, accounts),
+        onRead: (view, account) => applyCreditRead(view, account, accounts),
       })
 
       // ── 登录（协议在 auth-flow.ts） ──────────────────────────────────────
@@ -1128,11 +1135,43 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
         },
       }
 
-      const chat = createRaccoonChatDriver({
-        clientVersion,
-        // 本次调用所选账号自己的设备标识优先；没有账号上下文才用桌面端那份。
-        deviceId: (context) => context?.deviceId ?? deviceId(),
-      })
+      const chat: ChatDriver = {
+        ...createRaccoonChatDriver({
+          clientVersion,
+          // 本次调用所选账号自己的设备标识优先；没有账号上下文才用桌面端那份。
+          deviceId: (context) => context?.deviceId ?? deviceId(),
+        }),
+        /**
+         * 空流/无 body 的失败：探一次"是不是没额度了"。
+         *
+         * 小浣熊的余额不足有时是 HTTP 400/429 且 body 被网关吞掉（`400 status
+         * code (no body)`）。这种 message 里没有任何可识别文案，池不会暂停账号，
+         * 抽屉里也就没有徽标——用户只会看到同一句话反复出现。这次探测是唯一能
+         * 拿到事实的地方：读一次余额，可用为 0 就按额度类暂停。
+         *
+         * 探测失败（网络/限流）不改变结论：返回 `undefined`，维持原来的可重试分类。
+         */
+        async explainAmbiguousFailure(context) {
+          try {
+            const accountId = context?.accountId
+            if (accountId === undefined) return undefined
+            const account =
+              accountId === DESKTOP_ACCOUNT_ID ? await desktopAccount() : await store.find(accountId)
+            if (account === undefined || account.material.length === 0) return undefined
+            const device = deviceIdFor(account)
+            const view = await readCreditsView(account.material, device === undefined ? {} : { deviceId: device })
+            const available = view.fields['available']
+            if (available === undefined || available > 0) return undefined
+            return new LlmError(
+              '该账号积分不足（可用余额为 0），已暂停参与轮换；充值或每日额度刷新后会自动回来。',
+              NO_POINTS_CODE,
+            )
+          } catch (error) {
+            deps.logger.warn(`dsh-connect-desktop: raccoon 额度探测失败，保持原分类：${safeErrorMessage(error)}`)
+            return undefined
+          }
+        },
+      }
 
       return {
         descriptor: RACCOON_DESCRIPTOR,
