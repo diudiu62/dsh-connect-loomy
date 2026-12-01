@@ -24,9 +24,11 @@ import { isRecord } from '../shared/text.js'
 import {
   DEFAULT_AUTH_RECHECK_MS,
   DEFAULT_POOL_COOLDOWN_MS,
+  NON_OFFICIAL_CLIENT_BENCH_MS,
   RATE_LIMIT_CODE,
   authRecheckCooldownMs,
   classifyUnavailable,
+  isNonOfficialClientBlock,
   pointsCooldownMs,
   rateLimitCooldownMs,
 } from './pool.js'
@@ -160,6 +162,8 @@ export interface AccountsStoreOptions {
   pointsCooldownMs?: () => number
   /** 401 首次复核的基准窗口（配置项 `authRecheckMs`）。 */
   authRecheckMs?: () => number
+  /** 200109「非官方客户端」的窗口（配置项 `nonOfficialCooldownMs`，缺省十二小时）。 */
+  nonOfficialCooldownMs?: () => number
   now?: () => number
 }
 
@@ -201,6 +205,11 @@ export function createAccountsStore(options: AccountsStoreOptions): AccountsStor
     typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback
   const pointsWindow = (): number => configured(options.pointsCooldownMs?.(), pointsCooldownMs())
   const authWindow = (): number => configured(options.authRecheckMs?.(), DEFAULT_AUTH_RECHECK_MS)
+  /** 200109 的窗口：配置优先，非法值退回共享默认。 */
+  const nonOfficialWindow = (): number => {
+    const value = options.nonOfficialCooldownMs?.()
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : NON_OFFICIAL_CLIENT_BENCH_MS
+  }
   let cache: AccountsDocument | undefined
   let cacheAt = 0
   /** Serialise read-modify-write so two writes cannot drop an account. */
@@ -474,7 +483,20 @@ export function createAccountsStore(options: AccountsStoreOptions): AccountsStor
         match.unavailableAt = at
         match.unavailableCode = code
         match.unavailableMessage = message
-        if (code === RATE_LIMIT_CODE) {
+        if (isNonOfficialClientBlock(code, message)) {
+          /*
+           * 200109「检测到异常调用或非官方客户端访问」：**直接跳最长档**。
+           *
+           * 上游文案写着"限制将在几小时后自动解除，期间不支持提前恢复"。限流
+           * 那条 10 分钟起步的阶梯对它是错的——到点时限制必然还在，撞一次就
+           * 重新计时，账号永远回不来。连续命中数照常记（便于展示"被判定几次"），
+           * 但窗口不给阶梯机会。
+           */
+          match.unavailableStreak = (match.unavailableStreak ?? 0) + 1
+          windowMs = nonOfficialWindow()
+          match.unavailableUntil = at + windowMs
+          recoverAt = at + windowMs
+        } else if (code === RATE_LIMIT_CODE) {
           /*
            * 窗口在失败那一刻定死，并把连续命中次数一起落盘：
            *

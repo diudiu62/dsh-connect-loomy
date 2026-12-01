@@ -118,8 +118,36 @@ export function rateLimitCooldownMs(consecutiveHits: number, baseMs: number = DE
  */
 export function isRiskControlLimit(message?: string): boolean {
   if (message === undefined) return false
-  return /\b200108\b|异常调用|暂时受限|abnormal call/iu.test(message)
+  return /\b(200108|200109)\b|异常调用|非官方客户端|暂时受限|abnormal call|non-official client/iu.test(message)
 }
+
+/**
+ * 上游判定"这是非官方客户端"（小浣熊 `429 code 200109`）。
+ *
+ * 与 {@link isRiskControlLimit} 分开：200108「异常调用」是**行为**画像（并发、
+ * 频率、设备共用），调整用法还能改善；200109 明确写着"检测到异常调用或非官方
+ * 客户端访问"，是**客户端指纹**判定——请求头、UA、SDK 痕迹这些插件侧改不动的
+ * 东西。后果也不同：200109 的文案自带"限制将在几小时后自动解除，期间不支持
+ * 提前恢复"，所以冷却窗口必须直接取阶梯上限，反复试探只会被重新计时。
+ */
+export function isNonOfficialClientBlock(code?: string, message?: string): boolean {
+  if (code !== undefined && code.trim() === '200109') return true
+  if (message === undefined) return false
+  return /\b200109\b|非官方客户端|non-official client/iu.test(message)
+}
+
+/**
+ * 200109 的默认冷却窗口：**十二小时**。
+ *
+ * 文案说"几小时后自动解除"，而 2026-12-01 的实测把区间收窄到：
+ * 被标记 1 小时内的账号仍然 429 200109，被标记 23 小时的账号已经恢复 200。
+ * 所以六小时（原值）偏短——很可能到点仍未解除，重试一次就重新计时，账号
+ * 永远回不来；十二小时在两条已知边界之内，且留给真正恢复的账号一个不长的等待。
+ *
+ * 这是**猜测加实测边界**，不是精确值：供应商没给出确切时长，所以做成配置项
+ * （`nonOfficialCooldownMs`），用户被误伤时可以自己调。
+ */
+export const NON_OFFICIAL_CLIENT_BENCH_MS = 12 * 60 * 60 * 1000
 
 /**
  * Failures that mean "this login is dead **right now**".
@@ -293,6 +321,8 @@ export interface DesktopBenchOptions {
   pointsCooldownMs?: () => number
   /** 401 首次复核的基准窗口（配置项 `authRecheckMs`）。 */
   authRecheckMs?: () => number
+  /** 200109「非官方客户端」的窗口（配置项 `nonOfficialCooldownMs`）。 */
+  nonOfficialCooldownMs?: () => number
 }
 
 export function createDesktopBench(options: DesktopBenchOptions = {}): DesktopBench {
@@ -305,6 +335,7 @@ export function createDesktopBench(options: DesktopBenchOptions = {}): DesktopBe
   const configured = (value: number | undefined, fallback: number): number =>
     typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback
   const pointsWindow = (): number => configured(options.pointsCooldownMs?.(), pointsCooldownMs())
+  const nonOfficialWindow = (): number => configured(options.nonOfficialCooldownMs?.(), NON_OFFICIAL_CLIENT_BENCH_MS)
   const authWindow = (): number => configured(options.authRecheckMs?.(), DEFAULT_AUTH_RECHECK_MS)
   const entries = new Map<
     string,
@@ -325,12 +356,21 @@ export function createDesktopBench(options: DesktopBenchOptions = {}): DesktopBe
        * - **额度**：**平窗**。零余额每次重试都是同一句"积分不足"，阶梯只会把
        *   刚充完钱的人挡在门外。
        */
+      /*
+       * 出厂判定（200109「非官方客户端访问」）直接跳最长档。
+       *
+       * 上游文案自己写着"限制将在几小时后自动解除，期间不支持提前恢复"，所以
+       * 限流那条 10 分钟起步的阶梯对它是错的：到点时限制必然还在，撞一次就
+       * 重新计时，账号等于永远回不来。这里不给阶梯机会。
+       */
+      const nonOfficial = isNonOfficialClientBlock(code, message)
       const stillBenched = previous?.until !== undefined && at < previous.until
       const sameKind = previous?.kind === kind
       const stepped = kind === 'auth' || (kind === 'temporary' && isRateLimitFailure(code, message))
       const streak = stepped ? (stillBenched && sameKind ? (previous?.streak ?? 1) : 0) + 1 : 0
-      const window =
-        kind === 'points'
+      const window = nonOfficial
+        ? nonOfficialWindow()
+        : kind === 'points'
           ? pointsWindow()
           : kind === 'auth'
             ? authRecheckCooldownMs(streak, authWindow())
@@ -422,6 +462,8 @@ export interface PoolOptions {
   pointsCooldownMs?: () => number
   /** 401 首次复核的基准窗口（配置项 `authRecheckMs`）。 */
   authRecheckMs?: () => number
+  /** 200109「非官方客户端」的窗口（配置项 `nonOfficialCooldownMs`）。 */
+  nonOfficialCooldownMs?: () => number
   now?: () => number
   /** Injectable for deterministic tests. */
   random?: () => number
@@ -440,6 +482,7 @@ export function createAccountPool(options: PoolOptions): AccountPool {
   const configured = (value: number | undefined, fallback: number): number =>
     typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback
   const pointsWindow = (): number => configured(options.pointsCooldownMs?.(), pointsCooldownMs())
+  const nonOfficialWindow = (): number => configured(options.nonOfficialCooldownMs?.(), NON_OFFICIAL_CLIENT_BENCH_MS)
   const authWindow = (): number => configured(options.authRecheckMs?.(), DEFAULT_AUTH_RECHECK_MS)
   /** 上次失败是 auth 类（登录态/密钥）。文案据此分叉，不再等于"永不回来"。 */
   const isAuthFailure = (account: StoredAccount): boolean =>

@@ -39,11 +39,18 @@ import type {
   VendorModule,
   VendorRuntime,
 } from '../../vendor-sdk/contracts.js'
-import type { AuthLoginView, AuthLogoutView, AuthSendCodeView, AuthStateView } from '../../shared/views.js'
+import type {
+  AuthLoginView,
+  AuthLogoutView,
+  AuthSendCodeView,
+  AuthStateView,
+  DiagnosticsProbe,
+} from '../../shared/views.js'
 import {
   DEFAULT_AUTH_RECHECK_MS,
   DEFAULT_POINTS_COOLDOWN_MS,
   DEFAULT_POOL_COOLDOWN_MS,
+  NON_OFFICIAL_CLIENT_BENCH_MS,
   NO_POINTS_CODE,
   POOL_COOLING_CODE,
   classifyUnavailable,
@@ -102,7 +109,7 @@ import {
 import { readDeviceId } from './device.js'
 import { readRaccoonAppVersion } from './app-version.js'
 import { safeErrorMessage, formatDateTime } from '../../shared/text.js'
-import { createRaccoonChatDriver } from './provider.js'
+import { createRaccoonChatDriver, raccoonHeaderPreview } from './provider.js'
 import {
   encryptRaccoonPhone,
   fetchUserInfo,
@@ -112,6 +119,12 @@ import {
   sendSmsCode,
   type PhoneEncryptor,
 } from './auth-flow.js'
+
+/** 诊断面板里"UA 改不了"那一行：把限制和原因写死在用户看得到的地方。 */
+const USER_AGENT_LIMIT_NOTE =
+  'User-Agent 由 DSH 的 pi-ai 适配器在请求头组装之后强制覆盖为 deepseek-harness/<版本>，' +
+  '插件层无法改写；官方客户端是 Electron(Chromium) 的 UA。' +
+  '若上游按 UA 判定"非官方客户端"，这一项是当前改不掉的差异（需要本地中继才能接管出站头）。'
 
 /** 卡片的品牌色（小浣熊的橙）。 */
 const RACCOON_ACCENT = '#FF6A1F'
@@ -154,11 +167,39 @@ export const RACCOON_CONFIG_DEFAULTS = {
    */
   concurrency: 2,
   /**
+   * 补浏览器上下文头（`Origin` / `Referer` / `Sec-Fetch-*` / `Accept-Language`）。
+   *
+   * 官方对话请求来自 `xiaohuanxiong.com` 自己的网页运行时，浏览器会自动带这些
+   * 头；插件从 Node 里发请求一个都不带，是 200109「非官方客户端访问」最直接的
+   * 可修差异之一。留开关是因为它毕竟是在模仿浏览器指纹，用户应当能自己关。
+   */
+  browserContext: true,
+  /**
+   * `X-Client-Device-ID` 全部使用客户端安装时生成的那一份。
+   *
+   * 默认 **false**：每个插件账号一个 uuid，拆开"一台设备 N 个号"的画像
+   * （缓解 200108 行为风控）。打开后所有账号共用一个设备指纹，更像"单机官方
+   * 客户端"——当上游按"设备指纹必须与会话创建时一致"判定 200109（客户端风控）
+   * 时，这是更保守的一侧。
+   *
+   * 两种都说得通，取舍取决于上游实际看哪个信号，所以留成开关供 A/B：布尔值在
+   * 设置卡片里就是勾选框，不会像枚举字符串那样被拼错、然后静默退回默认。
+   */
+  desktopDeviceId: false,
+  /**
    * 池窗口与积分读取节流（与 Loomy 同一套默认值，来自 core 常量）。
    *
    * 用户可以在设置卡片里按自己的账号数量/网关严格程度调整；非法值由 core 退回默认。
    */
   cooldownMs: DEFAULT_POOL_COOLDOWN_MS,
+  /**
+   * 200109「非官方客户端」的窗口。
+   *
+   * 实测边界（2026-12-01）：被标记 1 小时内的账号仍 429，被标记 23 小时的账号
+   * 已恢复。上游只说"几小时"，所以取十二小时——比六小时更安全（六小时到点大概率
+   * 还没解除，重试一次就重新计时），又不至于让真恢复的账号白等一天。
+   */
+  nonOfficialCooldownMs: NON_OFFICIAL_CLIENT_BENCH_MS,
   pointsCooldownMs: DEFAULT_POINTS_COOLDOWN_MS,
   authRecheckMs: DEFAULT_AUTH_RECHECK_MS,
   creditsFailureTtlMs: CREDITS_FAILURE_TTL_MS,
@@ -170,10 +211,10 @@ export const RACCOON_CONFIG_DEFAULTS = {
  * 配置页的分组（由供应商声明，core 只按它归位）。
  */
 export const RACCOON_CONFIG_GROUPS: ConfigGroupDeclaration[] = [
-  { id: 'connection', labelKey: 'config.group.connection', keys: ['enabled', 'baseURL', 'pointsURL', 'clientVersion', 'orgCode', 'nationCode'] },
+  { id: 'connection', labelKey: 'config.group.connection', keys: ['enabled', 'baseURL', 'pointsURL', 'clientVersion', 'orgCode', 'nationCode', 'browserContext', 'desktopDeviceId'] },
   { id: 'cache', labelKey: 'config.group.cache', keys: ['catalogTtlMs'] },
   { id: 'credits', labelKey: 'config.group.credits', keys: ['creditsTtlMs', 'creditsFailureTtlMs', 'creditsConcurrency', 'creditsSpacingMs'] },
-  { id: 'limits', labelKey: 'config.group.limits', keys: ['concurrency', 'cooldownMs', 'pointsCooldownMs', 'authRecheckMs'] },
+  { id: 'limits', labelKey: 'config.group.limits', keys: ['concurrency', 'cooldownMs', 'nonOfficialCooldownMs', 'pointsCooldownMs', 'authRecheckMs'] },
   { id: 'models', labelKey: 'config.group.models', keys: ['visionModelIds', 'textOnlyModelIds'] },
 ]
 
@@ -188,7 +229,16 @@ export const RACCOON_CONFIG_SCHEMA = z.object({
   catalogTtlMs: z.natural().default(RACCOON_CONFIG_DEFAULTS.catalogTtlMs).description('模型目录缓存毫秒'),
   creditsTtlMs: z.natural().default(RACCOON_CONFIG_DEFAULTS.creditsTtlMs).description('积分余额缓存毫秒'),
   concurrency: z.natural().default(RACCOON_CONFIG_DEFAULTS.concurrency).description('每个账号同时打到上游的请求数上限（官方客户端形态是 2；0 = 不限）'),
+  browserContext: z.boolean().default(RACCOON_CONFIG_DEFAULTS.browserContext).description('补浏览器上下文头（Origin/Referer/Sec-Fetch-*）：官方客户端是网页运行时，会自带这些头'),
+  desktopDeviceId: z
+    .boolean()
+    .default(RACCOON_CONFIG_DEFAULTS.desktopDeviceId)
+    .description('所有账号共用客户端那一份 X-Client-Device-ID（更像单机官方客户端；默认关 = 每账号独立，拆开设备画像）'),
   cooldownMs: z.natural().default(RACCOON_CONFIG_DEFAULTS.cooldownMs).description('失败后暂停该账号的基础窗口（毫秒）'),
+  nonOfficialCooldownMs: z
+    .natural()
+    .default(RACCOON_CONFIG_DEFAULTS.nonOfficialCooldownMs)
+    .description('被判定「非官方客户端」(200109) 时暂停该账号的时长（毫秒）；实测 1 小时仍被拒、23 小时已恢复'),
   pointsCooldownMs: z.natural().default(RACCOON_CONFIG_DEFAULTS.pointsCooldownMs).description('积分不足时暂停该账号的时长（毫秒）'),
   authRecheckMs: z.natural().default(RACCOON_CONFIG_DEFAULTS.authRecheckMs).description('登录失效后首次自动复核的等待（毫秒；连续失败按 2 倍升到 6 小时封顶）'),
   creditsFailureTtlMs: z.natural().default(RACCOON_CONFIG_DEFAULTS.creditsFailureTtlMs).description('积分读取失败后的重试间隔（毫秒）'),
@@ -313,6 +363,7 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
           | 'catalogTtlMs'
           | 'creditsTtlMs'
           | 'concurrency'
+          | 'nonOfficialCooldownMs'
           | 'cooldownMs'
           | 'pointsCooldownMs'
           | 'authRecheckMs'
@@ -342,6 +393,22 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
         if (typeof raw === 'string' && raw.trim().length > 0) return raw.trim()
         return readRaccoonAppVersion() ?? DEFAULT_RACCOON_CLIENT_VERSION
       }
+      /** 站点 origin：从 `baseURL` 推，自定义部署也跟着走。 */
+      const siteOrigin = (): string | undefined => {
+        try {
+          return new URL(baseURL()).origin
+        } catch {
+          return undefined
+        }
+      }
+      const desktopDeviceId = (): boolean => {
+        const value = rawSetting('desktopDeviceId')
+        return typeof value === 'boolean' ? value : RACCOON_CONFIG_DEFAULTS.desktopDeviceId
+      }
+      const browserContext = (): boolean => {
+        const value = rawSetting('browserContext')
+        return typeof value === 'boolean' ? value : RACCOON_CONFIG_DEFAULTS.browserContext
+      }
       const orgCode = (): string | undefined => {
         const value = stringSetting('orgCode')
         return value.length === 0 ? undefined : value
@@ -366,6 +433,7 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
       const desktopBench = createDesktopBench({
         now,
         cooldownMs: () => numberSetting('cooldownMs'),
+        nonOfficialCooldownMs: () => numberSetting('nonOfficialCooldownMs'),
         pointsCooldownMs: () => numberSetting('pointsCooldownMs'),
         authRecheckMs: () => numberSetting('authRecheckMs'),
       })
@@ -413,6 +481,7 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
         desktop: desktopIdentity,
         // 窗口在失败那一刻写进账号文件，账号库必须读同一份配置（见 core/accounts.ts）。
         cooldownMs: () => numberSetting('cooldownMs'),
+        nonOfficialCooldownMs: () => numberSetting('nonOfficialCooldownMs'),
         pointsCooldownMs: () => numberSetting('pointsCooldownMs'),
         authRecheckMs: () => numberSetting('authRecheckMs'),
         /**
@@ -588,6 +657,7 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
         now,
         // 三个窗口都从配置读；非法值由 core 退回默认（误配置不会把池变成永久禁用）。
         cooldownMs: () => numberSetting('cooldownMs'),
+        nonOfficialCooldownMs: () => numberSetting('nonOfficialCooldownMs'),
         pointsCooldownMs: () => numberSetting('pointsCooldownMs'),
         authRecheckMs: () => numberSetting('authRecheckMs'),
         ...(options.random === undefined ? {} : { random: options.random }),
@@ -607,9 +677,14 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
         // 桌面端身份：它本来就是客户端那份。
         if (account.origin === 'desktop') return deviceId()
         /*
-         * 插件账号：只用自己的 uuid。还没补上（`list()` 迁移之前）就**不带头**，
-         * 绝不回退桌面端那份——九个账号共用一个设备指纹正是 2026-11-23 `200108`
-         * 的画像，回退等于把要拆的东西又黏回去。
+         * `desktop` 模式：全部用客户端那一份——更像"单机官方客户端"，代价是
+         * 多账号共用一个指纹（200108 的画像）。
+         */
+        if (desktopDeviceId()) return deviceId()
+        /*
+         * `per-account`（默认）：插件账号只用自己的 uuid。还没补上（`list()`
+         * 迁移之前）就**不带头**，绝不回退桌面端那份——九个账号共用一个设备指纹
+         * 正是 2026-11-23 `200108` 的画像，回退等于把要拆的东西又黏回去。
          */
         return account.deviceId
       }
@@ -887,6 +962,7 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
             token: credential.material,
             ...(orgCode() === undefined ? {} : { orgCode: orgCode() }),
             clientVersion: clientVersion(),
+            browserContext: browserContext(),
             ...(credential.deviceId === undefined ? {} : { deviceId: credential.deviceId }),
           })
         },
@@ -932,6 +1008,7 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
               pointsURL: url,
               ...(orgCode() === undefined ? {} : { orgCode: orgCode() }),
               clientVersion: clientVersion(),
+              browserContext: browserContext(),
               ...(identity === undefined ? {} : { deviceId: identity }),
               now,
             })
@@ -1023,6 +1100,7 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
             token,
             ...(orgCode() === undefined ? {} : { orgCode: orgCode() }),
             clientVersion: clientVersion(),
+            browserContext: browserContext(),
             ...(device === undefined ? {} : { deviceId: device }),
           })
           if (view === undefined) {
@@ -1226,6 +1304,81 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
         },
       }
 
+      /**
+       * 余额探针：复用**生产路径的完整降级链**，而不只是 origin 候选。
+       *
+       * 为什么要改：生产读取（`readCreditsView`）在 `points/v1/balance` 403 之后会
+       * 退到 `office/v3/setting_info` 拿 `available_points`（标 `degraded`），面板
+       * 因此**有数字**；而探针只打了 balance，于是诊断页红着、实际功能是好的——
+       * 用户看到的是"探针说坏了，可余额明明显示着"。
+       *
+       * 探针的价值就在于它测的必须**是与生产同一个东西**，所以这里走同一条链：
+       * 余额接口 → 设置摘要（[裸域, www] 两条 origin），并如实标出数字的来源。
+       */
+      const probeCredits = async (token: string, device?: string): Promise<DiagnosticsProbe> => {
+        let balanceError: unknown
+        try {
+          /* 走与真实读取同一条 origin 候选链（www ↔ 裸域）。 */
+          const value = await readBalance(token, device)
+          return { path: 'balance', ok: true, reason: `ok（余额接口；可用 ${value.available ?? '—'}）` }
+        } catch (error) {
+          balanceError = error
+        }
+        const settingUrls = [...new Set([settingInfoUrl(baseURL()), wwwPointsUrl(settingInfoUrl(baseURL()))])]
+        for (const url of settingUrls) {
+          try {
+            const points = await fetchSettingPoints({
+              token,
+              url,
+              ...(orgCode() === undefined ? {} : { orgCode: orgCode() }),
+              clientVersion: clientVersion(),
+              browserContext: browserContext(),
+              ...(device === undefined ? {} : { deviceId: device }),
+              now,
+            })
+            return {
+              path: 'balance',
+              ok: true,
+              reason:
+                `可用 ${points.available ?? '—'}（来源：设置摘要 setting_info；` +
+                `余额接口不可用：${safeErrorMessage(balanceError)}。面板会标"降级"，没有每日/奖励/充值拆分）`,
+            }
+          } catch {
+            /* 这个 origin 也不通：换下一个，最后按余额接口的原始错误报告。 */
+          }
+        }
+        return { path: 'balance', ok: false, reason: safeErrorMessage(balanceError) }
+      }
+
+      /**
+       * 诊断面板用的一行"本次会发出的客户端身份头"。
+       *
+       * 不含 `Authorization`（pi-ai 在更外层加），所以可以安全渲染。附上设备标识
+       * 的来源说明：`X-Client-Device-ID` 是唯一一个"两种风控方向相反"的开关，
+       * 用户对着日志排查时必须知道自己现在站在哪一侧。
+       */
+      const headerPreviewReason = (deviceId: string | undefined): string => {
+        try {
+          const preview = raccoonHeaderPreview({
+            clientVersion: clientVersion(),
+            clientName: RACCOON_CLIENT_NAME,
+            ...(siteOrigin() === undefined ? {} : { origin: siteOrigin() as string }),
+            browserContext: browserContext(),
+            ...(deviceId === undefined ? {} : { deviceId }),
+          })
+          const shown = preview.map((entry) => `${entry.name}=${entry.value}`).join('; ')
+          const source =
+            deviceId === undefined
+              ? '设备标识：未读到（客户端未安装/未登录）'
+              : desktopDeviceId()
+                ? '设备标识：客户端那一份（desktopDeviceId=true，所有账号共用）'
+                : '设备标识：本账号自己的 uuid（desktopDeviceId=false）'
+          return `${shown}。${source}。`
+        } catch (error) {
+          return `无法生成头预览：${safeErrorMessage(error)}`
+        }
+      }
+
       return {
         descriptor: RACCOON_DESCRIPTOR,
         /**
@@ -1256,6 +1409,12 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
         /**
          * 活体探针：目录与余额各打一次，逐条回传原文。永不抛错。
          */
+        /**
+         * 一行可读的"本次会发出的客户端身份头"。
+         *
+         * `X-Client-Device-ID` 按模式显示来源（账号自己的 uuid / 客户端那一份），
+         * 因为它是两个风控（200108 行为、200109 指纹）里唯一方向相反的开关。
+         */
         async probeEndpoints() {
           const picked = await pickCredential()
           if (picked.kind !== 'credential') {
@@ -1264,6 +1423,8 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
                 ? `登录态已过期（${picked.sourcePath}），请在小浣熊客户端重新登录`
                 : picked.problem
             return [
+              { path: 'headers', ok: true, reason: headerPreviewReason(undefined) },
+              { path: 'user-agent', ok: false, reason: USER_AGENT_LIMIT_NOTE },
               { path: 'catalog', ok: false, reason },
               { path: 'balance', ok: false, reason },
             ]
@@ -1278,6 +1439,7 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
                   token: material,
                   ...(orgCode() === undefined ? {} : { orgCode: orgCode() as string }),
                   clientVersion: clientVersion(),
+                  browserContext: browserContext(),
                   ...(probeDevice === undefined ? {} : { deviceId: probeDevice }),
                 })
                 return { path: 'catalog', ok: true, reason: `ok（${models.length} 个模型）` }
@@ -1285,21 +1447,19 @@ export function createRaccoonModule(options: RaccoonModuleOptions = {}): VendorM
                 return { path: 'catalog', ok: false, reason: safeErrorMessage(error) }
               }
             })(),
-            (async () => {
-              try {
-                /*
-                 * 走与真实读取**同一条**候选链（www → 裸域）。早先这里直接打配置里
-                 * 的裸域，于是余额其实读得到的时候，诊断页照样报 403——探针必须复用
-                 * 生产路径，否则它测的是另一个东西。
-                 */
-                const value = await readBalance(material, probeDevice)
-                return { path: 'balance', ok: true, reason: `ok（可用 ${value.available ?? '—'}）` }
-              } catch (error) {
-                return { path: 'balance', ok: false, reason: safeErrorMessage(error) }
-              }
-            })(),
+            probeCredits(material, probeDevice),
           ])
-          return [catalog, balance]
+          /*
+           * 指纹自述：判断"是不是被判定非官方客户端"时，用户需要看到我们**实际
+           * 发了什么**，而不是从代码里推断。头集不含 `Authorization`，可以安全
+           * 渲染；UA 那条单独一行说明它被宿主强制覆盖、插件改不了。
+           */
+          return [
+            { path: 'headers', ok: true, reason: headerPreviewReason(probeDevice) },
+            { path: 'user-agent', ok: false, reason: USER_AGENT_LIMIT_NOTE },
+            catalog,
+            balance,
+          ]
         },
 
         lastPick: () => lastPick,
@@ -1339,7 +1499,13 @@ export {
   RACCOON_PROVIDER_ID,
   RACCOON_VENDOR_NAME,
 } from './constants.js'
-export { createRaccoonChatDriver, prepareRaccoonHeaders, raccoonDisplayName, toPiModel } from './provider.js'
+export {
+  createRaccoonChatDriver,
+  prepareRaccoonHeaders,
+  raccoonDisplayName,
+  raccoonHeaderPreview,
+  toPiModel,
+} from './provider.js'
 export { RACCOON_CREDIT_FIELDS, toCreditsView } from './credits.js'
 export { readDeviceId, resetDeviceIdCache } from './device.js'
 export { DESKTOP_ACCOUNT_ID } from '../../core/accounts.js'

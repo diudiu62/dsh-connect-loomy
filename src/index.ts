@@ -396,7 +396,9 @@ export {
   disqualifiesAccount,
   isRiskControlLimit,
   disqualifiesFailureCode,
+  isNonOfficialClientBlock,
   isRateLimitFailure,
+  NON_OFFICIAL_CLIENT_BENCH_MS,
   createDesktopBench,
   rateLimitCooldownMs,
   authRecheckCooldownMs,
@@ -490,11 +492,12 @@ export {
   RACCOON_DISPLAY_NAME,
   RACCOON_PROVIDER_ID,
   raccoonDisplayName,
+  raccoonHeaderPreview,
   prepareRaccoonHeaders,
   createRaccoonChatDriver,
   createRaccoonModule,
 } from './vendors/raccoon/index.js'
-export { fetchCatalog, parseCatalog, parseModel, raccoonHeaders, RaccoonError } from './vendors/raccoon/catalog.js'
+export { fetchCatalog, parseCatalog, parseModel, raccoonHeaders, originOf, RaccoonError } from './vendors/raccoon/catalog.js'
 export {
   fetchSettingPoints,
   parseSettingPoints,

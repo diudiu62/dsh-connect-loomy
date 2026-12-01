@@ -25,6 +25,8 @@ import {
   RATE_LIMIT_COOLDOWN_MAX_MS,
   rateLimitCooldownMs,
   isRiskControlLimit,
+  isNonOfficialClientBlock,
+  NON_OFFICIAL_CLIENT_BENCH_MS,
   POOL_ROUTE,
 } from '../../lib/index.js'
 
@@ -514,4 +516,53 @@ test('the new pool/credits knobs show up in the settings card', () => {
   }
   assert.equal(byKey.get('authRecheckMs').group, 'limits')
   assert.equal(byKey.get('creditsConcurrency').group, 'credits')
+})
+
+/**
+ * 200109「检测到异常调用或非官方客户端访问」是**客户端指纹**判定，不是频率
+ * 判定（200108）。文案自己写着"限制将在几小时后自动解除，期间不支持提前恢复"，
+ * 所以窗口必须直接取阶梯上限：走 10 分钟起步的阶梯会到点再撞一次、被重新计时。
+ */
+test('the non-official-client block is detected and pinned to the longest window', () => {
+  const body =
+    '429: {"code":200109,"message":"检测到异常调用或非官方客户端访问，账号已临时限制使用，限制将在几小时后自动解除，期间不支持提前恢复 [200109]","type":"rate_limit_error"}'
+  assert.equal(isNonOfficialClientBlock('RATE_LIMIT', body), true)
+  assert.equal(isNonOfficialClientBlock('200109', ''), true)
+  assert.equal(isNonOfficialClientBlock('RATE_LIMIT', '429 rate limited'), false)
+  assert.equal(isNonOfficialClientBlock(undefined, undefined), false)
+  // 仍然属于"风险控制"类，必须被 bench（不能当成普通 4xx 放过）。
+  assert.equal(isRiskControlLimit(body), true)
+
+  const bench = createDesktopBench({ now: () => 1_700_000_000_000 })
+  const verdict = bench.markUnavailable('desktop', 'RATE_LIMIT', body)
+  assert.equal(verdict.cooldownMs, NON_OFFICIAL_CLIENT_BENCH_MS, '直接跳最长档，不给阶梯机会')
+  // 与普通限流的首次窗口明显不同：后者是基础窗口。
+  const ordinary = createDesktopBench({ now: () => 1_700_000_000_000 })
+  assert.equal(ordinary.markUnavailable('desktop', 'RATE_LIMIT', '429 rate limit').cooldownMs, DEFAULT_POOL_COOLDOWN_MS)
+})
+
+/**
+ * 200109 的窗口：默认十二小时，可由 `nonOfficialCooldownMs` 覆盖，非法值退回默认。
+ *
+ * 依据是 2026-12-01 的实测边界——被标记 1 小时的账号仍 429，被标记 23 小时的账号
+ * 已恢复 200。原来的六小时（阶梯上限）卡在两条边界之间，很可能到点仍未解除、
+ * 重试一次就重新计时。
+ */
+test('the non-official-client window is twelve hours by default and configurable', () => {
+  assert.equal(NON_OFFICIAL_CLIENT_BENCH_MS, 12 * 60 * 60 * 1000)
+  const body = '429: {"code":200109,"message":"检测到异常调用或非官方客户端访问"}'
+
+  const fallback = createDesktopBench({ now: () => 1_000_000 })
+  assert.equal(fallback.markUnavailable('desktop', 'RATE_LIMIT', body).cooldownMs, NON_OFFICIAL_CLIENT_BENCH_MS)
+
+  const overridden = createDesktopBench({ now: () => 1_000_000, nonOfficialCooldownMs: () => 3 * 3600_000 })
+  assert.equal(overridden.markUnavailable('desktop', 'RATE_LIMIT', body).cooldownMs, 3 * 3600_000)
+
+  // 0/负数会让"每次失败都立刻重试"，必须退回默认而不是照单全收。
+  const invalid = createDesktopBench({ now: () => 1_000_000, nonOfficialCooldownMs: () => 0 })
+  assert.equal(invalid.markUnavailable('desktop', 'RATE_LIMIT', body).cooldownMs, NON_OFFICIAL_CLIENT_BENCH_MS)
+
+  // 普通限流仍然走阶梯（10 分钟起步），不受这个开关影响。
+  const ordinary = createDesktopBench({ now: () => 1_000_000, nonOfficialCooldownMs: () => 3 * 3600_000 })
+  assert.equal(ordinary.markUnavailable('desktop', 'RATE_LIMIT', '429 rate limit').cooldownMs, DEFAULT_POOL_COOLDOWN_MS)
 })

@@ -26,7 +26,7 @@ import {
   RACCOON_OK_CODE,
   RACCOON_TIMEOUT_MS,
 } from './constants.js'
-import { raccoonHeaders } from './catalog.js'
+import { originOf, raccoonHeaders } from './catalog.js'
 
 /**
  * 上游桶名 → 视图 key 的唯一映射。
@@ -149,6 +149,10 @@ export async function fetchBalance(options: {
   orgCode?: string
   clientVersion?: string
   deviceId?: string
+  /** 站点 origin；给了就补浏览器上下文头。 */
+  origin?: string
+  /** 是否补浏览器上下文头（缺省补）。 */
+  browserContext?: boolean
   timeoutMs?: number
   fetchImpl?: typeof fetch
   now?: () => number
@@ -164,6 +168,9 @@ export async function fetchBalance(options: {
         ...(options.orgCode === undefined ? {} : { orgCode: options.orgCode }),
         ...(options.clientVersion === undefined ? {} : { clientVersion: options.clientVersion }),
         ...(options.deviceId === undefined ? {} : { deviceId: options.deviceId }),
+        // Origin 必须与本次请求的主机一致（余额接口会换到 www 再试一次）。
+        ...((options.origin ?? originOf(url)) === undefined ? {} : { origin: (options.origin ?? originOf(url)) as string }),
+        ...(options.browserContext === undefined ? {} : { browserContext: options.browserContext }),
       }),
       signal: controller.signal,
     })
@@ -263,6 +270,10 @@ export async function fetchBills(options: {
   orgCode?: string
   clientVersion?: string
   deviceId?: string
+  /** 站点 origin；给了就补浏览器上下文头。 */
+  origin?: string
+  /** 是否补浏览器上下文头（缺省补）。 */
+  browserContext?: boolean
   timeoutMs?: number
   fetchImpl?: typeof fetch
   url?: string
@@ -283,6 +294,9 @@ export async function fetchBills(options: {
         ...(options.orgCode === undefined ? {} : { orgCode: options.orgCode }),
         ...(options.clientVersion === undefined ? {} : { clientVersion: options.clientVersion }),
         ...(options.deviceId === undefined ? {} : { deviceId: options.deviceId }),
+        // Origin 必须与本次请求的主机一致（余额接口会换到 www 再试一次）。
+        ...((options.origin ?? originOf(url)) === undefined ? {} : { origin: (options.origin ?? originOf(url)) as string }),
+        ...(options.browserContext === undefined ? {} : { browserContext: options.browserContext }),
       }),
       signal: controller.signal,
     })
@@ -354,6 +368,10 @@ export async function fetchSettingPoints(options: {
   orgCode?: string
   clientVersion?: string
   deviceId?: string
+  /** 站点 origin；给了就补浏览器上下文头。 */
+  origin?: string
+  /** 是否补浏览器上下文头（缺省补）。 */
+  browserContext?: boolean
   timeoutMs?: number
   fetchImpl?: typeof fetch
   now?: () => number
@@ -369,6 +387,9 @@ export async function fetchSettingPoints(options: {
         ...(options.orgCode === undefined ? {} : { orgCode: options.orgCode }),
         ...(options.clientVersion === undefined ? {} : { clientVersion: options.clientVersion }),
         ...(options.deviceId === undefined ? {} : { deviceId: options.deviceId }),
+        // Origin 必须与本次请求的主机一致（余额接口会换到 www 再试一次）。
+        ...((options.origin ?? originOf(url)) === undefined ? {} : { origin: (options.origin ?? originOf(url)) as string }),
+        ...(options.browserContext === undefined ? {} : { browserContext: options.browserContext }),
       }),
       signal: controller.signal,
     })

@@ -25,6 +25,8 @@ import {
   parseModel,
   raccoonHeaders,
   createRaccoonChatDriver,
+  raccoonHeaderPreview,
+  originOf,
   raccoonClientPlatform,
   readRaccoonAppVersion,
   DEFAULT_RACCOON_CLIENT_VERSION,
@@ -328,4 +330,93 @@ test('chat driver sends the desktop identity set, per-account device id included
   // 别的路由一概不碰。
   const foreign = driver.prepareHeaders({ provider: 'loomy', model: 'x', baseURL: 'https://other.test' }, new Headers())
   assert.equal(foreign.get('x-client-name'), null)
+})
+
+/**
+ * 浏览器上下文头：官方对话请求来自 `xiaohuanxiong.com` 自己的网页运行时，浏览器
+ * 会自动带 Origin / Referer / Sec-Fetch-* / Accept-Language；插件从 Node 里发
+ * 请求一个都不带——这是 200109「非官方客户端访问」最直接的可修差异。
+ */
+test('the chat driver carries the browser context the official web runtime sends', () => {
+  const driver = createRaccoonChatDriver({
+    clientVersion: () => '1.2.0',
+    origin: () => 'https://xiaohuanxiong.com',
+    browserContext: () => true,
+    deviceId: () => 'device-1',
+  })
+  const request = { provider: 'raccoon', model: 'm', baseURL: 'https://xiaohuanxiong.com/api/web/llm/v2' }
+  const headers = driver.prepareHeaders(request, new Headers())
+  assert.equal(headers.get('origin'), 'https://xiaohuanxiong.com')
+  assert.equal(headers.get('referer'), 'https://xiaohuanxiong.com/')
+  assert.equal(headers.get('accept-language'), 'zh-CN,zh;q=0.9,en;q=0.8')
+  assert.equal(headers.get('sec-fetch-site'), 'same-origin')
+  assert.equal(headers.get('sec-fetch-mode'), 'cors')
+  assert.equal(headers.get('sec-fetch-dest'), 'empty')
+  // 客户端身份头仍然在。
+  assert.equal(headers.get('x-client-name'), 'raccoon-work')
+  assert.equal(headers.get('x-client-device-id'), 'device-1')
+
+  // 关掉开关就一个都不发（用户有权不模仿浏览器指纹）。
+  const off = createRaccoonChatDriver({
+    clientVersion: () => '1.2.0',
+    origin: () => 'https://xiaohuanxiong.com',
+    browserContext: () => false,
+    deviceId: () => 'device-1',
+  })
+  const plain = off.prepareHeaders(request, new Headers())
+  assert.equal(plain.get('origin'), null)
+  assert.equal(plain.get('sec-fetch-site'), null)
+  assert.equal(plain.get('x-client-name'), 'raccoon-work', '客户端身份头不受开关影响')
+})
+
+/**
+ * 诊断面板的"指纹自述"：判断是不是被判定非官方客户端时，用户需要看到我们
+ * **实际发了什么**，而不是从代码里推断。预览不含 Authorization，可以安全渲染。
+ */
+test('the header preview reports exactly what will be sent, without the token', () => {
+  const rows = raccoonHeaderPreview({
+    clientVersion: '1.2.0',
+    deviceId: 'uuid-abc',
+    origin: 'https://xiaohuanxiong.com',
+    browserContext: true,
+  })
+  const names = rows.map((row) => row.name)
+  assert.ok(names.includes('x-client-name'))
+  assert.ok(names.includes('x-client-device-id'))
+  assert.ok(names.includes('origin'))
+  assert.ok(names.includes('sec-fetch-site'))
+  assert.ok(!names.includes('authorization'), '预览里绝不能出现凭据')
+  assert.equal(rows.find((row) => row.name === 'x-client-device-id').value, 'uuid-abc')
+
+  // 关掉浏览器上下文 → 那批头一个都不出现。
+  const minimal = raccoonHeaderPreview({ clientVersion: '1.2.0', origin: 'https://x.test', browserContext: false })
+  assert.ok(!minimal.some((row) => row.name === 'origin'))
+  assert.ok(minimal.some((row) => row.name === 'x-client-platform'), '客户端身份头不受开关影响')
+})
+
+/**
+ * `Origin` 必须跟着**本次请求的主机**走。
+ *
+ * 余额接口有"裸域 403 就换 `www.` 再试"的候选链。若 Origin 用配置里的裸域写死，
+ * 第二条请求就是向 `www` 主机声称自己是裸域——网关按 Origin/Host 不一致判 403
+ * 完全可能，而用户看到的是"余额读不到"。
+ */
+test('the browser-context Origin follows the host actually being called', () => {
+  const bare = 'https://xiaohuanxiong.com/api/web/points/v1/balance'
+  const www = 'https://www.xiaohuanxiong.com/api/web/points/v1/balance'
+  assert.equal(originOf(bare), 'https://xiaohuanxiong.com')
+  assert.equal(originOf(www), 'https://www.xiaohuanxiong.com')
+  assert.equal(raccoonHeaders('tok', { origin: originOf(bare), browserContext: true })['Origin'], 'https://xiaohuanxiong.com')
+  assert.equal(raccoonHeaders('tok', { origin: originOf(www), browserContext: true })['Origin'], 'https://www.xiaohuanxiong.com')
+  // 非 URL 输入不炸，只是不补头。
+  assert.equal(originOf('not a url'), undefined)
+  assert.equal(raccoonHeaders('tok', { browserContext: true })['Origin'], undefined)
+})
+
+test('the chat driver derives Origin from the request baseURL, not a fixed value', () => {
+  const driver = createRaccoonChatDriver({ clientVersion: () => '1.2.0', browserContext: () => true, deviceId: () => 'd' })
+  const bare = driver.prepareHeaders({ provider: 'raccoon', model: 'm', baseURL: 'https://xiaohuanxiong.com/api/web/llm/v2' }, new Headers())
+  assert.equal(bare.get('origin'), 'https://xiaohuanxiong.com')
+  const other = driver.prepareHeaders({ provider: 'raccoon', model: 'm', baseURL: 'https://www.xiaohuanxiong.com/api/web/llm/v2' }, new Headers())
+  assert.equal(other.get('origin'), 'https://www.xiaohuanxiong.com', 'Origin 跟着 baseURL 走')
 })

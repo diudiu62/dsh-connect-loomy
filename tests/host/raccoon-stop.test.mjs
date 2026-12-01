@@ -8,7 +8,7 @@
  * when the first account comes back.
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -71,10 +71,13 @@ test('a fully benched pool stops instead of spending a restricted account', asyn
       },
     )
 
-    // 预测器同样停手：探针不该在全部冷却时发请求。
+    // 探针同样停手：上游取数（catalog/balance）不该在全部冷却时发请求。
+    // `headers` / `user-agent` 是本地自述，永远可用。
     const probes = await runtime.probeEndpoints()
-    assert.equal(probes.every((probe) => probe.ok === false), true)
-    assert.match(probes[0].reason, /冷却中|限制/u)
+    const upstreamProbes = probes.filter((probe) => probe.path === 'catalog' || probe.path === 'balance')
+    assert.equal(upstreamProbes.every((probe) => probe.ok === false), true)
+    assert.match(upstreamProbes[0].reason, /冷却中|限制/u)
+    assert.ok(probes.some((probe) => probe.path === 'headers' && probe.ok === true), '头预览不受冷却影响')
   } finally {
     if (saved.auth === undefined) delete process.env['RACCOON_AUTH_FILE']
     else process.env['RACCOON_AUTH_FILE'] = saved.auth
@@ -245,6 +248,106 @@ test('a body-less 4xx is resolved by probing the balance', async (t) => {
     const healthy = await runtime.chat.explainAmbiguousFailure({ accountId: added.id })
     assert.equal(healthy, undefined)
   } finally {
+    if (saved.auth === undefined) delete process.env['RACCOON_AUTH_FILE']
+    else process.env['RACCOON_AUTH_FILE'] = saved.auth
+    if (saved.device === undefined) delete process.env['RACCOON_DEVICE_ID_FILE']
+    else process.env['RACCOON_DEVICE_ID_FILE'] = saved.device
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+/**
+ * 设备标识开关（`desktopDeviceId`）：唯一一个"两种风控方向相反"的开关。
+ *
+ * false（默认）每账号一个 uuid —— 拆开"一台设备 N 个号"的行为画像（200108）；
+ * true 全部用客户端那一份 —— 更像单机官方客户端（对 200109 的保守假设）。
+ * 用布尔而不是枚举字符串：设置卡片里就是勾选框，拼错了不会静默退回默认。
+ */
+test('the device-identifier switch flips every account onto the client identity', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'raccoon-device-'))
+  const saved = {
+    auth: process.env['RACCOON_AUTH_FILE'],
+    device: process.env['RACCOON_DEVICE_ID_FILE'],
+  }
+  const deviceFile = join(dir, 'desktop-device-identity.json')
+  writeFileSync(deviceFile, JSON.stringify({ clientDeviceId: 'desktop-uuid' }))
+  process.env['RACCOON_AUTH_FILE'] = join(dir, 'no-auth.json')
+  process.env['RACCOON_DEVICE_ID_FILE'] = deviceFile
+  try {
+    const perAccount = createRaccoonModule().create(fakeDeps(dir))
+    const a = await perAccount.accounts.add({ kind: 'credentials', material: 'tok-a', label: 'a' })
+    const b = await perAccount.accounts.add({ kind: 'credentials', material: 'tok-b', label: 'b' })
+    const rows = await perAccount.accounts.list({ force: true })
+    const devices = rows.map((row) => row.deviceId)
+    assert.equal(new Set(devices).size, 2, '默认每账号一个 uuid')
+    assert.ok(!devices.includes('desktop-uuid'), '默认不用客户端那一份')
+
+    // 打开开关：所有账号都落在客户端那一份上，但仍保留自己的 uuid 以便切回。
+    const shared = createRaccoonModule().create(fakeDeps(dir, { desktopDeviceId: true }))
+    const resolved = await shared.resolveCredential('raccoon')
+    assert.equal(resolved.deviceId, 'desktop-uuid')
+    void a
+    void b
+  } finally {
+    if (saved.auth === undefined) delete process.env['RACCOON_AUTH_FILE']
+    else process.env['RACCOON_AUTH_FILE'] = saved.auth
+    if (saved.device === undefined) delete process.env['RACCOON_DEVICE_ID_FILE']
+    else process.env['RACCOON_DEVICE_ID_FILE'] = saved.device
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+/**
+ * 余额探针必须复用**生产路径的完整降级链**。
+ *
+ * 生产读取在 `points/v1/balance` 403 之后会退到 `office/v3/setting_info` 拿
+ * `available_points`（标 `degraded`），面板因此有数字；旧探针只打了 balance，
+ * 于是诊断页红着、功能却是好的——"探针说坏了，可余额明明显示着"。
+ */
+test('the balance probe follows the same fallback chain as the panel', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'raccoon-probe-'))
+  const saved = {
+    auth: process.env['RACCOON_AUTH_FILE'],
+    device: process.env['RACCOON_DEVICE_ID_FILE'],
+  }
+  process.env['RACCOON_AUTH_FILE'] = join(dir, 'no-auth.json')
+  process.env['RACCOON_DEVICE_ID_FILE'] = join(dir, 'no-device.json')
+  const originalFetch = globalThis.fetch
+  const calls = []
+  globalThis.fetch = async (input) => {
+    const url = typeof input === 'string' ? input : String(input)
+    calls.push(url)
+    if (url.includes('/points/v1/balance')) {
+      return new Response('', { status: 403 }) // nginx 空 body，实测形态
+    }
+    if (url.includes('/office/v3/setting_info')) {
+      return new Response(
+        JSON.stringify({ biz_code: 'OK', code: 0, message: 'success', data: { available_points: 50066 } }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    if (url.includes('/model_catalog')) {
+      return new Response(JSON.stringify({ biz_code: 'OK', code: 0, data: { categories: [] } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    return new Response('', { status: 404 })
+  }
+  try {
+    const runtime = createRaccoonModule().create(fakeDeps(dir))
+    const added = await runtime.accounts.add({ kind: 'credentials', material: 'tok-x', label: 'x' })
+    await runtime.preferences.setActiveAccountId(added.id)
+    const probes = await runtime.probeEndpoints()
+    const balance = probes.find((probe) => probe.path === 'balance')
+    assert.ok(balance !== undefined)
+    assert.equal(balance.ok, true, '降级可用时探针不该报红')
+    assert.match(balance.reason, /50066/u, '数字来自设置摘要')
+    assert.match(balance.reason, /设置摘要/u)
+    assert.match(balance.reason, /降级/u)
+    assert.ok(calls.some((url) => url.includes('/points/v1/balance')), '先试过余额接口')
+  } finally {
+    globalThis.fetch = originalFetch
     if (saved.auth === undefined) delete process.env['RACCOON_AUTH_FILE']
     else process.env['RACCOON_AUTH_FILE'] = saved.auth
     if (saved.device === undefined) delete process.env['RACCOON_DEVICE_ID_FILE']

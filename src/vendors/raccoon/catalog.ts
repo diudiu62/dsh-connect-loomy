@@ -111,6 +111,22 @@ export function parseCatalog(body: unknown): CatalogModel[] {
   return models
 }
 
+/**
+ * 请求真实的站点 origin。
+ *
+ * 浏览器上下文头里的 `Origin` **必须**与这次请求的主机一致：余额接口有
+ * "裸域失败就换 `www.` 再试"的候选链（`credits.ts` 的 `wwwPointsUrl`），拿一个
+ * 固定的 origin 去发第二条，就是对 `www` 主机声称自己是裸域——网关按 Origin/Host
+ * 一致性判定的 403 正是这么来的。所以每个 fetcher 都用**自己要打的那个 URL** 推。
+ */
+export function originOf(url: string): string | undefined {
+  try {
+    return new URL(url).origin
+  } catch {
+    return undefined
+  }
+}
+
 /** 桌面端每次 API 调用都会带的请求头（对齐 asar `requestHeaders.js` 的字段集）。 */
 export function raccoonHeaders(
   token: string,
@@ -121,6 +137,10 @@ export function raccoonHeaders(
     requestId?: string
     clientName?: string
     clientPage?: string
+    /** 站点 origin；给了就补浏览器上下文头（see `provider.ts`）。 */
+    origin?: string
+    /** 是否补浏览器上下文头；缺省视为补（给了 origin 才生效）。 */
+    browserContext?: boolean
   } = {},
 ): Record<string, string> {
   const headers: Record<string, string> = {
@@ -134,6 +154,21 @@ export function raccoonHeaders(
   if (options.clientVersion !== undefined && options.clientVersion.length > 0) headers['X-Client-Version'] = options.clientVersion
   if (options.deviceId !== undefined && options.deviceId.length > 0) headers['X-Client-Device-ID'] = options.deviceId
   if (options.requestId !== undefined) headers['X-Request-Id'] = options.requestId
+  /*
+   * 与对话请求同一套浏览器上下文头：网关对 `/api/web/*` 的指纹判定不区分端点，
+   * 目录/余额这些"顺带"的请求缺了它们，同样会被算成非官方客户端的旁证。
+   */
+  if (options.browserContext !== false && options.origin !== undefined) {
+    const origin = options.origin.replace(/\/+$/u, '')
+    if (origin.length > 0) {
+      headers['Origin'] = origin
+      headers['Referer'] = `${origin}/`
+      headers['Accept-Language'] = 'zh-CN,zh;q=0.9,en;q=0.8'
+      headers['Sec-Fetch-Site'] = 'same-origin'
+      headers['Sec-Fetch-Mode'] = 'cors'
+      headers['Sec-Fetch-Dest'] = 'empty'
+    }
+  }
   return headers
 }
 
@@ -161,6 +196,10 @@ export async function fetchCatalog(options: {
   orgCode?: string
   clientVersion?: string
   deviceId?: string
+  /** 站点 origin；给了就补浏览器上下文头。 */
+  origin?: string
+  /** 是否补浏览器上下文头（缺省补）。 */
+  browserContext?: boolean
   timeoutMs?: number
   fetchImpl?: typeof fetch
 }): Promise<CatalogModel[]> {
@@ -175,6 +214,11 @@ export async function fetchCatalog(options: {
         ...(options.orgCode === undefined ? {} : { orgCode: options.orgCode }),
         ...(options.clientVersion === undefined ? {} : { clientVersion: options.clientVersion }),
         ...(options.deviceId === undefined ? {} : { deviceId: options.deviceId }),
+        // 按本次 URL 推：见 `originOf` 的注释（www 候选链）。
+        ...((options.origin ?? originOf(`${baseURL}/model_catalog`)) === undefined
+          ? {}
+          : { origin: (options.origin ?? originOf(`${baseURL}/model_catalog`)) as string }),
+        ...(options.browserContext === undefined ? {} : { browserContext: options.browserContext }),
       }),
       signal: controller.signal,
     })

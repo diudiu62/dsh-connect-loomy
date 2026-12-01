@@ -11,7 +11,7 @@ import assert from 'node:assert/strict'
 import { statSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { createAccountsStore, createDocument } from '../../lib/index.js'
+import { DEFAULT_POOL_COOLDOWN_MS, NON_OFFICIAL_CLIENT_BENCH_MS, createAccountsStore, createDocument } from '../../lib/index.js'
 import { tempDir } from './helpers.mjs'
 
 function storeIn(dir, options = {}) {
@@ -234,4 +234,20 @@ test('importing an unrecognized document is an error, never a silent zero', asyn
   assert.deepEqual(result, { added: 0, refreshed: 0, skipped: 0 })
   // store 层只回 0；诚实报错由路由层负责（routes.test 钉），这里钉的是
   // "store 不抛错、也不吞掉文档"这一半契约。
+})
+
+/**
+ * 200109 也走持久化这条线：解禁时刻与连续次数都落盘，重启不算白等。
+ */
+test('a non-official-client block is persisted with the longest window', async (t) => {
+  const dir = tempDir(t)
+  const store = storeIn(dir, { cooldownMs: () => DEFAULT_POOL_COOLDOWN_MS })
+  const { id } = await store.add({ kind: 'credentials', material: 'n'.repeat(40), label: 'one' })
+  const body =
+    '429: {"code":200109,"message":"检测到异常调用或非官方客户端访问，账号已临时限制使用，限制将在几小时后自动解除","type":"rate_limit_error"}'
+  const verdict = await store.markUnavailable(id, 'RATE_LIMIT', body)
+  assert.equal(verdict.cooldownMs, NON_OFFICIAL_CLIENT_BENCH_MS)
+  const row = await store.find(id)
+  assert.equal(row.unavailableUntil, verdict.recoverAt)
+  assert.ok(row.unavailableUntil - row.unavailableAt === NON_OFFICIAL_CLIENT_BENCH_MS)
 })
