@@ -541,6 +541,17 @@ export const CARD_CSS = `
   border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(15, 23, 42, 0.06));
 }
 .dcss-probe:last-child { border-bottom: 0; }
+/*
+ * 一条探针里需要多行显示的内容（当前是请求头：name=value 逐条一行）。
+ * 单行渲染时十几条头会糊成一整段，逐条比对根本没法做。
+ */
+.dcss-probe-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1 1 100%;
+  margin: 2px 0 4px;
+}
 
 /* Config groups: 一组一个标题。十个字段平铺时用户找不到要改的那一项。 */
 .dcss-field-group { display: flex; flex-direction: column; gap: 8px; }

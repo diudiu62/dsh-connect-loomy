@@ -197,12 +197,16 @@ export function createVendorSurface(options: SurfaceOptions): VendorSurface {
 
   const diagnostics = async (): Promise<{ view: Omit<VendorDiagnosticsView, 'ok'>; probes: DiagnosticsProbe[] }> => {
     const credential = await credentialView()
-    // Credential candidates are probes: they answer "where did you look?".
-    const probes: DiagnosticsProbe[] = credential.candidates.map((candidate) => ({
-      path: candidate.path,
-      ok: candidate.state === 'ok',
-      reason: candidate.reason,
-    }))
+    /*
+     * `probes` 只表示**上游现在怎么说**，所以这里恒为空：真实内容来自
+     * `runtime.probeEndpoints()`（`diagnostics/probe` 路由，会真的发请求）。
+     *
+     * 旧实现把凭据候选也塞进 `probes`，于是诊断页出现三段同样的路径——凭据结论
+     * 的候选、标题叫"凭据候选路径"的探针段、以及宿主路由。同一份数据在一个
+     * 500px 的面板里出现三次，用户只会觉得乱。凭据候选本来就完整地活在
+     * `credential.candidates` 里，`inspected` 另外回答"全部候选（含没走到的）"。
+     */
+    const probes: DiagnosticsProbe[] = []
     const catalog = runtime.catalog
     const rows = accounts === undefined ? [] : await accounts.list({ force: false })
     const failure = catalog?.lastError()

@@ -240,6 +240,11 @@ export type CardLocaleKey =
   | 'diagnostics.probes'
   | 'diagnostics.probe.run'
   | 'diagnostics.probe.hint'
+  | 'diagnostics.probe.notRun'
+  | 'diagnostics.probe.empty'
+  | 'diagnostics.inspected.extra'
+  | 'diagnostics.credential.candidatesSummary'
+  | 'diagnostics.credential.candidatesAll'
   | 'diagnostics.summary.probes'
   | 'diagnostics.credential.candidate'
   | 'diagnostics.probe.ok'
@@ -582,9 +587,14 @@ export const en: Record<CardLocaleKey, string> = {
   'diagnostics.copy': 'Copy all',
   'diagnostics.unavailable': 'The host does not expose the diagnostics route.',
   'diagnostics.loading': 'Loading diagnostics…',
-  'diagnostics.probes': 'Credential path candidates',
+  'diagnostics.probes': 'Upstream probes',
   'diagnostics.probe.run': 'Run probes',
-  'diagnostics.probe.hint': 'Probes are recorded on read. Run them to ask the upstream now.',
+  'diagnostics.probe.hint': 'Probes are not run on page load: run them to ask the upstream now.',
+  'diagnostics.probe.notRun': 'probes not run yet',
+  'diagnostics.probe.empty': 'No probe has been run this session. Local facts (credential paths, headers) are shown above; the probes are the only part that reaches the upstream.',
+  'diagnostics.inspected.extra': 'Other candidate paths (not opened this read)',
+  'diagnostics.credential.candidatesSummary': '{ok}/{total} usable',
+  'diagnostics.credential.candidatesAll': 'All candidate paths ({total})',
   'diagnostics.summary.probes': '{ok}/{total} probes ok',
   'diagnostics.credential.candidate': 'Candidate',
   'diagnostics.probe.ok': 'ok',
@@ -910,9 +920,14 @@ export const zh: Record<CardLocaleKey, string> = {
   'diagnostics.copy': '复制全部',
   'diagnostics.unavailable': '宿主未提供诊断路由。',
   'diagnostics.loading': '正在读取诊断信息…',
-  'diagnostics.probes': '凭据候选路径',
+  'diagnostics.probes': '上游探针',
   'diagnostics.probe.run': '运行探针',
-  'diagnostics.probe.hint': '下面是上次读取时记录的结果；点「运行探针」问一次上游现在的答案。',
+  'diagnostics.probe.hint': '打开页面时不会自动探测：点「运行探针」问一次上游现在的答案。',
+  'diagnostics.probe.notRun': '探针尚未运行',
+  'diagnostics.probe.empty': '本次会话还没运行过探针。上面的凭据路径与请求头是本地事实；只有探针会真的访问上游。',
+  'diagnostics.inspected.extra': '其余候选路径（本次读取没有打开）',
+  'diagnostics.credential.candidatesSummary': '{ok}/{total} 可用',
+  'diagnostics.credential.candidatesAll': '全部候选路径（{total}）',
   'diagnostics.summary.probes': '探针 {ok}/{total} 可用',
   'diagnostics.credential.candidate': '候选',
   'diagnostics.probe.ok': '可用',

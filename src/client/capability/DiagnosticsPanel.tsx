@@ -1,5 +1,17 @@
 /**
- * 诊断面板：**四段 + 一个折叠**，不再是一棵 7 层嵌套的 section 树。
+ * 诊断面板：**三段 + 一个折叠**，回答排障时真正会问的三个问题。
+ *
+ * 2026-12-01 又砍了一刀：同一份凭据路径在三个段落里各列了一遍（「凭据结论」的
+ * 候选、「凭据候选路径」段、以及「宿主路由」），`core/surface.ts` 还把凭据候选
+ * 冒充成"探针"塞进 `probes`——于是"凭据候选路径"这个标题下面是本地文件检查，
+ * 而真正的上游探针结果要点按钮才出现。现在：
+ *
+ *   - 凭据候选只在凭据段出现一次，`inspected` 里没走到的那些单独一行；
+ *   - 「上游探针」段只放探针结果，未运行就说未运行（不再显示 `0/0`）；
+ *   - 请求头那一条按 `; ` 拆行，逐条可比对；
+ *   - 删掉重复的「宿主路由」段，端点列表并入「上游」段。
+ *
+ * 历史（第一版重构的理由）：
  *
  * 原来的问题（都是实测出来的，不是审美）：
  * - 8 个 section 标题、7 层嵌套，整块 790px；用户要滚到底才知道结论；
@@ -68,8 +80,20 @@ export function DiagnosticsPanel({ t, vendorId, csrf }: DiagnosticsPanelProps) {
   }
 
   const failure = failureMessage(diagnostics.state as Loadable<unknown>, t)
-  const shownProbes = probes ?? view?.probes ?? []
+  /** 探针结果只来自**点过按钮**的那次：`view.probes` 永远是空的（见 core/surface.ts）。 */
+  const shownProbes = probes ?? []
   const probeOk = shownProbes.filter((entry) => entry.ok).length
+
+  /**
+   * 没被这次读取走到的候选路径。
+   *
+   * `credential.candidates` 只列"这次真的被打开过"的条目；`inspected` 是完整候选表。
+   * 排障时用户问的往往是"你到底会不会看这个路径"，所以把差集单独列出来——但不再
+   * 重复已经列过的那些（旧版把同一批路径在三个段落里各列了一遍）。
+   */
+  const candidateOk = (view?.credential.candidates ?? []).filter((candidate) => candidate.state === 'ok').length
+  const seenPaths = new Set((view?.credential.candidates ?? []).map((candidate) => candidate.path))
+  const extraPaths = (view?.inspected ?? []).filter((path) => !seenPaths.has(path))
 
   return (
     <>
@@ -80,7 +104,9 @@ export function DiagnosticsPanel({ t, vendorId, csrf }: DiagnosticsPanelProps) {
         <span className="dcss-summary-meta">
           {view === null
             ? t('diagnostics.loading')
-            : `${view.displayName} · ${t('diagnostics.summary.probes', { ok: probeOk, total: shownProbes.length })}`}
+            : probes === null
+              ? `${view.displayName} · ${t('diagnostics.probe.notRun')}`
+              : `${view.displayName} · ${t('diagnostics.summary.probes', { ok: probeOk, total: shownProbes.length })}`}
         </span>
         <span className="dcss-summary-spacer" />
         <CardButton onClick={() => void diagnostics.reload()}>{t('diagnostics.refresh')}</CardButton>
@@ -105,53 +131,96 @@ export function DiagnosticsPanel({ t, vendorId, csrf }: DiagnosticsPanelProps) {
             {view.credential.problem === undefined ? null : (
               <FactRow label={t('diagnostics.credential.problem')}>{view.credential.problem}</FactRow>
             )}
-            {view.credential.candidates.map((candidate) => (
-              <FactRow key={candidate.path} label={t('diagnostics.credential.candidate')}>
-                <Badge tone={candidate.state === 'ok' ? 'ok' : 'danger'}>
-                  {candidate.state === 'ok' ? t('diagnostics.probe.ok') : t('diagnostics.probe.fail')}
-                </Badge>
-                <span className="dcss-mono"> {candidate.path}</span>
-                {candidate.reason === '' ? null : <span className="dcss-hint"> — {candidate.reason}</span>}
-              </FactRow>
-            ))}
+            {/*
+              候选路径折叠成**一行摘要 + 一个展开**。
+              小浣熊有三个候选、Loomy 更多，逐条铺开时"凭据结论"这一段就占了半屏，
+              而平时真正有用的只有两条：读的是哪个文件（上面那行已经给了）、以及
+              "有没有别的备用路径"。所以一行给结论（x/y 可用），明细收起。
+            */}
+            <FactRow label={t('diagnostics.credential.candidate')}>
+              <Badge tone={candidateOk === view.credential.candidates.length ? 'ok' : 'danger'}>
+                {t('diagnostics.credential.candidatesSummary', {
+                  ok: String(candidateOk),
+                  total: String(view.credential.candidates.length),
+                })}
+              </Badge>
+              {extraPaths.length === 0 ? null : (
+                <span className="dcss-hint"> · {t('diagnostics.inspected.extra')} {extraPaths.length}</span>
+              )}
+            </FactRow>
+            <details className="dcss-details" data-dcss-cap="credential-candidates">
+              <summary className="dcss-add-summary">
+                {t('diagnostics.credential.candidatesAll', { total: String(view.credential.candidates.length + extraPaths.length) })}
+              </summary>
+              {view.credential.candidates.map((candidate) => (
+                <div key={candidate.path} className="dcss-probe">
+                  <Badge tone={candidate.state === 'ok' ? 'ok' : 'danger'}>
+                    {candidate.state === 'ok' ? t('diagnostics.probe.ok') : t('diagnostics.probe.fail')}
+                  </Badge>
+                  <span className="dcss-mono">{candidate.path}</span>
+                  {candidate.reason === '' ? null : <span className="dcss-hint"> — {candidate.reason}</span>}
+                </div>
+              ))}
+              {extraPaths.map((path) => (
+                <div key={path} className="dcss-probe">
+                  <Badge tone="ok">{t('diagnostics.probe.ok')}</Badge>
+                  <span className="dcss-mono">{path}</span>
+                  <span className="dcss-hint"> — {t('diagnostics.inspected.extra')}</span>
+                </div>
+              ))}
+            </details>
           </Section>
 
           <Section
             title={t('diagnostics.probes')}
             cap="probes"
             actions={
-              // 按钮归到它自己那一段：原来它和段标题同名，动作与对象分家。
               <CardButton onClick={() => void probe()} disabled={probing || csrf === null} data-dcss-cap="probe">
                 {probing ? t('diagnostics.loading') : t('diagnostics.probe.run')}
               </CardButton>
             }
           >
             {probeError === null ? null : <Notice tone="error">{probeError}</Notice>}
-            {shownProbes.length === 0 ? (
-              <p className="dcss-hint">{t('diagnostics.report.none')}</p>
-            ) : (
-              shownProbes.map((entry) => (
-                <div key={entry.path} className="dcss-probe">
-                  <Badge tone={entry.ok ? 'ok' : 'danger'}>
-                    {entry.ok ? t('diagnostics.probe.ok') : t('diagnostics.probe.fail')}
-                  </Badge>
-                  <span className="dcss-mono">{entry.path}</span>
+            {shownProbes.length === 0 ? <p className="dcss-hint">{t('diagnostics.probe.empty')}</p> : null}
+            {shownProbes.map((entry) => (
+              <div key={entry.path} className="dcss-probe" data-dcss-cap="probe-row">
+                <Badge tone={entry.ok ? 'ok' : 'danger'}>
+                  {entry.ok ? t('diagnostics.probe.ok') : t('diagnostics.probe.fail')}
+                </Badge>
+                <span className="dcss-mono">{entry.path}</span>
+                {/*
+                  请求头那一条是 `name=value; name=value` 的一整行：单行渲染会糊成
+                  一大坨、没法逐条比对。按 `; ` 拆成多行，其余探针保持单行。
+                */}
+                {entry.path === 'headers' ? (
+                  <div className="dcss-probe-lines">
+                    {entry.reason
+                      .split('; ')
+                      .map((line) => line.trim())
+                      .filter((line) => line.length > 0)
+                      .map((line, index) => (
+                        <span key={`${entry.path}-${index}`} className="dcss-mono">
+                          {line.replace(/[。.]$/u, '')}
+                        </span>
+                      ))}
+                  </div>
+                ) : (
                   <span className="dcss-hint"> {entry.reason}</span>
-                </div>
-              ))
-            )}
+                )}
+              </div>
+            ))}
             {probes === null ? <p className="dcss-hint">{t('diagnostics.probe.hint')}</p> : null}
           </Section>
 
-          <Section title={t('diagnostics.report.routes')} cap="routes">
-            <p className="dcss-hint">
-              {(view.inspected ?? []).length === 0
-                ? t('diagnostics.report.none')
-                : (view.inspected ?? []).join('\n')}
-            </p>
+          <Section title={t('diagnostics.upstream')} cap="upstream">
             <FactRow label={t('diagnostics.upstream.baseUrl')}>
               <span className="dcss-mono">{view.baseUrl || '—'}</span>
             </FactRow>
+            {view.endpoints.map((endpoint) => (
+              <FactRow key={`${endpoint.label}-${endpoint.url}`} label={endpoint.label}>
+                <span className="dcss-mono">{endpoint.url}</span>
+              </FactRow>
+            ))}
           </Section>
 
           {/*

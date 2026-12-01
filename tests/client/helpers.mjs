@@ -338,6 +338,7 @@ export function defaultRoutes(overrides = {}) {
     [`${base}/status`]: { body: STATUS },
     [`${base}/loomy/credits`]: { body: CREDITS },
     [`${base}/loomy/diagnostics`]: { body: DIAGNOSTICS },
+    [`${base}/loomy/diagnostics/probe`]: { body: DIAGNOSTIC_PROBES },
     [`${base}/loomy/auth/state`]: {
       body: { ok: true, pluginLoggedIn: false, effectiveSource: 'desktop', phone: '138****0000' },
     },
@@ -454,6 +455,22 @@ export const CREDITS = {
   ],
 }
 
+/** `/diagnostics/probe` 载荷：真的打了一次上游之后的四条。 */
+export const DIAGNOSTIC_PROBES = {
+  ok: true,
+  probes: [
+    {
+      path: 'headers',
+      ok: true,
+      reason:
+        'accept-language=zh-CN,zh;q=0.9; origin=https://acme.test; x-client-name=raccoon-work; x-client-page=background。设备标识：本账号自己的 uuid（desktopDeviceId=false）。',
+    },
+    { path: 'user-agent', ok: false, reason: 'User-Agent 由 DSH 的 pi-ai 适配器强制覆盖，插件层无法改写。' },
+    { path: 'catalog', ok: true, reason: 'ok（6 个模型）' },
+    { path: 'balance', ok: true, reason: '可用 10544（来源：设置摘要 setting_info）' },
+  ],
+}
+
 /** `/diagnostics` 载荷（新契约：供应商一片，含逐字保留的上游错误）。 */
 export const DIAGNOSTICS = {
   ok: true,
@@ -478,10 +495,12 @@ export const DIAGNOSTICS = {
     '/Users/test/Library/Application Support/loomy/auth-session.json',
     '/Users/test/.config/loomy/auth-session.json',
   ],
-  probes: [
-    { path: '/Users/test/Library/Application Support/loomy/auth-session.json', ok: true, reason: '已读取' },
-    { path: '/Users/test/.config/loomy/auth-session.json', ok: false, reason: '文件不存在' },
-  ],
+  /*
+   * 空数组是**新契约**：`probes` 只表示"上游现在怎么说"，由 `/diagnostics/probe`
+   * 真打一次才有内容；凭据候选活在 `credential.candidates` 里，不再借道 probes
+   * （旧版因此把同一批路径在三个段落里各列了一遍）。
+   */
+  probes: [],
   catalog: { total: 3, enabled: 2, refreshedAt: 1794575000000 },
   accounts: { total: 1, healthy: 1 },
   lastError: {
