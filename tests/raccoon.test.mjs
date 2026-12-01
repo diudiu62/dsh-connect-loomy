@@ -143,8 +143,13 @@ test('catalog: empty or malformed bodies yield an empty list, never a throw', ()
 test('headers: bearer + client identity, org code only when set', () => {
   const base = raccoonHeaders('tok')
   assert.equal(base['Authorization'], 'Bearer tok')
-  // 平台值对齐桌面端主进程的映射（asar desktopDeviceIdentity.js），不再发兜底 `desktop`。
-  assert.equal(base['X-Client-Platform'], raccoonClientPlatform('darwin'))
+  /*
+   * 平台值对齐桌面端主进程的映射（asar desktopDeviceIdentity.js），不再发兜底 `desktop`。
+   * 这里必须比对**无参**调用的结果：`raccoonHeaders` 用的是 `process.platform`，
+   * 拿 `raccoonClientPlatform('darwin')` 去比，等于断言"跑测试的机器必须是 macOS"
+   * ——CI 在 Linux 上就红在这一行（映射本身在下面那条测试里逐平台钉死）。
+   */
+  assert.equal(base['X-Client-Platform'], raccoonClientPlatform())
   assert.equal(base['X-Client-Name'], 'raccoon-work')
   assert.equal(base['X-Client-Page'], 'background')
   assert.equal(base['X-Org-Code'], undefined)
