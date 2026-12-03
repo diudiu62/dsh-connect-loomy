@@ -453,6 +453,11 @@ export {
   sessionFingerprint,
 } from './vendors/loomy/auth.js'
 export { accountIdOf, isOurRoute, routeDisplayName, routeForSlot, slotForRoute } from './vendors/loomy/accounts.js'
+export {
+  extractLocalStorageRecords,
+  LOOMY_LOCAL_STORAGE_KEY,
+  readLocalStorageSession,
+} from './vendors/loomy/local-storage.js'
 export { POOL_ROUTE } from './vendors/loomy/constants.js'
 
 /** 一个供应商的账号文档路径（诊断/测试用）。 */
@@ -471,6 +476,7 @@ export {
 export {
   configFromEnv,
   decryptLoomyEnv,
+  LOOMY_APP_ENV_FILE_ENV,
   loomyAppEnvCandidates,
   PHONE_PATTERN,
   resetXfyunConfigCache,
