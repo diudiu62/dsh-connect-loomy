@@ -65,12 +65,18 @@
 > 解析失败时降级为“未登录”，不要抛错误弹窗。`updatedAt` 只可用于展示“登录时间”，不可用于
 > 判断有效性——有效性只能靠上游响应。
 
-**Windows 说明**：上表的 Windows 路径与兜底搜索是 Electron `userData` 惯例的**推断**，未在 Windows
-实机取证（本文其余标注 `[实测]` 的结论都来自 macOS）。产品名在不同构建里并不稳定，因此插件按
-「固定候选 → 有界搜索」两级发现：候选全部未命中时才扫描 app-data 根，且扫描只发生在**未登录**
-状态；设置卡片「重新检测」会同时清掉登录态缓存与扫描缓存。若客户端装在非常规目录（MSIX 包、
-自定义安装路径），把它的 `auth-session.json` 绝对路径写进 `LOOMY_AUTH_SESSION_FILE` 即可跳过全部
-猜测——该变量是**排他替换**，设置后不会再碰任何桌面端默认路径。
+**Windows 说明（0.9.39 实机取证，2026-12）**：Windows 版 Loomy **不写** `auth-session.json`。
+同一个 `{session, userid, phone}` 落在渲染进程的 Chromium Local Storage 里，即
+`%APPDATA%\Loomy\Local Storage\leveldb` 下的 LevelDB，键名 `loomy-auth-session`，值为
+`\x01` 前缀 + UTF-8 JSON（`{"phone","maskedPhone","session","userid","loggedInAt"(ISO 8601)}`，
+`session` 仍是 32 位 hex，`loggedInAt` 是 ISO 字符串而非毫秒数）。实测该 `session` 直接打
+`/user/identity`、`/points/records` 均返回 `000000`。因此上表的 Windows 路径只是候选之一，
+插件按「JSON 固定候选 → Local Storage 候选 → 有界搜索」三级发现；Local Storage 是**目录**，
+读取器只做按键名字节扫描 + 平衡括号解析（LevelDB 前缀压缩/`snappy` 压缩块内的记录读不出来，
+此时提示「重新登录一次」让客户端重写 `.log`）。产品名在不同构建里并不稳定，扫描只发生在
+**未登录**状态；设置卡片「重新检测」会同时清掉登录态缓存与扫描缓存。若客户端装在非常规目录
+（MSIX 包、自定义安装路径），把它的 `auth-session.json` 绝对路径写进 `LOOMY_AUTH_SESSION_FILE`
+即可跳过全部猜测——该变量是**排他替换**，设置后不会再碰任何桌面端默认路径。
 
 ### 1.2 会话失效的上游响应（重点）
 

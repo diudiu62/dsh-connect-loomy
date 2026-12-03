@@ -28,6 +28,7 @@ import { asString, isRecord, safeErrorMessage, toEpochMs } from '../../shared/te
 import { authSessionCandidates, primaryAuthPath, type AuthCandidate } from '../../shared/paths.js'
 import type { AuthDiscovery } from '../../shared/discover.js'
 import { identityUrl, requestPlatform } from './upstream.js'
+import { readLocalStorageSession } from './local-storage.js'
 
 /** Why a credential candidate did not yield a session. */
 export type AuthFailureReason = 'missing' | 'unreadable' | 'invalid_json' | 'invalid_shape' | 'encrypted'
@@ -102,7 +103,10 @@ function originLabel(origin: AuthCandidate['origin']): string {
 
 /** Render "where we looked" without repeating the headline path. */
 function describeInspected(inspected: readonly InspectedCandidate[]): string {
-  const shown = inspected.slice(0, 10).map((entry) => `${entry.path}（${originLabel(entry.origin)}）`)
+  // Windows now inspects ~13 places (JSON files plus the Local Storage LevelDB
+  // directories), so the cap exists only to stop a pathological list — it must
+  // not hide a candidate the user could actually act on.
+  const shown = inspected.slice(0, 16).map((entry) => `${entry.path}（${originLabel(entry.origin)}）`)
   const rest = inspected.length - shown.length
   return `${shown.join('、')}${rest > 0 ? `；另有 ${rest} 处候选` : ''}`
 }
@@ -120,7 +124,7 @@ function failureProblem(
       // the plugin store, which the desktop client never writes, so the user
       // was told to log in to a file that only this plugin can create. List
       // every location actually inspected instead, and name the escape hatch.
-      return `本机没有找到 Loomy 登录态文件。已查找：${describeInspected(inspected.length > 0 ? inspected : [{ path, origin: 'default', state: 'missing' }])}。请启动 Loomy 客户端并完成登录，然后点设置卡片的「重新检测」；无需重启 DSH。若 Loomy 装在其它位置，把它的 auth-session.json 路径写进环境变量 LOOMY_AUTH_SESSION_FILE 即可。`
+      return `本机没有找到 Loomy 登录态（auth-session.json 与客户端本地存储都没有命中）。已查找：${describeInspected(inspected.length > 0 ? inspected : [{ path, origin: 'default', state: 'missing' }])}。请启动 Loomy 客户端并完成登录，然后点设置卡片的「重新检测」；无需重启 DSH。若 Loomy 装在非常规目录，把它的 auth-session.json 路径写进环境变量 LOOMY_AUTH_SESSION_FILE 即可（也可以在卡片里用手机号验证码直接登录）。`
     case 'unreadable':
       return `Loomy 登录态文件存在但无法读取（${path}）${detail === undefined ? '' : `：${detail}`}。请检查文件权限（当前用户需要可读权限）。`
     case 'invalid_json':
@@ -181,6 +185,35 @@ type ProbeOutcome =
   | { view: CredentialCandidateView }
 
 /**
+ * Read the sign-in out of the desktop client's Chromium Local Storage.
+ *
+ * The Windows build has no `auth-session.json`; this is the only trace a
+ * signed-in client leaves there. Every failure maps onto the same `state`
+ * vocabulary as a file, so the card and `doctor` need no special case.
+ */
+async function probeLocalStorage(candidate: AuthCandidate): Promise<ProbeOutcome> {
+  const result = await readLocalStorageSession(candidate.path)
+  switch (result.kind) {
+    case 'ok':
+      return {
+        view: candidateView(candidate, 'ok', `已读取客户端本地存储（${result.sourcePath}）`),
+        document: {
+          session: result.document.session,
+          ...(result.document.phone === undefined ? {} : { phone: result.document.phone }),
+          ...(result.document.userId === undefined ? {} : { userId: result.document.userId }),
+          loginAt: result.document.loginAt,
+        },
+      }
+    case 'unreadable':
+      return { view: candidateView(candidate, 'unreadable', result.detail) }
+    case 'invalid_shape':
+      return { view: candidateView(candidate, 'invalid_shape', result.detail) }
+    default:
+      return { view: candidateView(candidate, 'missing', result.detail) }
+  }
+}
+
+/**
  * Read and classify one candidate file.
  *
  * A missing or malformed file is a normal "signed out" state: the outcome
@@ -188,6 +221,7 @@ type ProbeOutcome =
  * can explain what to do and the CLI can report it.
  */
 async function probeAuthFile(candidate: AuthCandidate): Promise<ProbeOutcome> {
+  if (candidate.kind === 'local-storage') return probeLocalStorage(candidate)
   try {
     await stat(candidate.path)
   } catch (error) {
