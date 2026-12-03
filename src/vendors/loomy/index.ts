@@ -395,6 +395,10 @@ export function createLoomyModule(options: LoomyModuleOptions = {}): VendorModul
           return {
             ok: true,
             pluginLoggedIn,
+            // 卡片据此判断"藏不藏验证码表单"：多账号下登录是追加，藏了只会逼人先登出。
+            // Loomy 恒为 `accounts: 'multi'`（见 LOOMY_DESCRIPTOR），登录服务也总是
+            // 带着账号表，所以这里不是条件值。
+            multiAccount: true,
             effectiveSource: !snapshot.found
               ? 'none'
               : snapshot.sourceOrigin === 'plugin'

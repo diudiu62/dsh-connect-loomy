@@ -219,6 +219,14 @@ export interface AuthStateView {
   ok: true
   /** The plugin holds its own login (not borrowed from the desktop client). */
   pluginLoggedIn: boolean
+  /**
+   * 这家用**多账号**存身份（`accounts.json`）而不是单会话文件。
+   *
+   * 卡片用它决定"已经有一份兼容登录态时要不要藏掉验证码表单"：单会话时代再登
+   * 一次会覆盖原会话，所以必须先登出；多账号模式下每次登录是**追加**账号，藏表单
+   * 只会逼用户先点一次毫无意义的「退出」。
+   */
+  multiAccount?: boolean
   effectiveSource: 'plugin' | 'desktop' | 'env' | 'none'
   phone?: string
   userId?: string

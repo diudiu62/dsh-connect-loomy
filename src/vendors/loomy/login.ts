@@ -263,13 +263,21 @@ export function createLoginService(deps: LoginDeps) {
      */
     async logout(): Promise<LogoutResult> {
       if (deps.accounts !== undefined) {
-        // Multi-account: "sign out" without an id means "detach every stored
-        // account"; the card's per-account rows call `removeAccount` instead.
+        /*
+         * 多账号：这里退出的是**兼容用的单会话文件**，不是账号表。
+         *
+         * 旧注释写着"detach every stored account"，但实现从来没删过账号——
+         * 那也确实是更危险的行为（一个没带 id 的请求删掉整张账号表）。逐个删账号
+         * 走账号行上的「移除」(`removeAccount`)，这里只清文件。
+         */
         const result = await clearPluginAuthSession(deps.storageDir())
         if (result.kind === 'failure') return { ok: false, code: result.code, message: result.message }
         deps.invalidateAuth()
         await deps.refreshRoutes?.()
-        return { ok: true, message: '已退出登录。若 Loomy 桌面端仍处于登录状态，会改用它的登录态。' }
+        return {
+          ok: true,
+          message: '已清掉插件内的兼容登录态；账号列表里的账号不受影响（要删某个账号请点那一行的「移除」）。',
+        }
       }
       const result = await clearPluginAuthSession(deps.storageDir())
       if (result.kind === 'failure') return { ok: false, code: result.code, message: result.message }
