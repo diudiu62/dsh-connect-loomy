@@ -1,0 +1,119 @@
+# 把 Loomy / 小浣熊的上游网关当作普通 OpenAI 兼容供应商「静态注册」进 DSH。
+#
+# 用法：把下面两条 entry 追加到 ~/.dsh/profiles/web/cordis.patch.yml 的顶层数组末尾
+#       （该 profile 是 patchReload: live，保存即生效）。凭据写在 ~/.dsh/.env，
+#       launcher 会把 $DSH_HOME/.env 读进进程环境，apiKeyEnv 按名字取：
+#
+#   LOOMY_SESSION=<~/Library/Application Support/loomy/auth-session.json 的 session>
+#   RACCOON_ACCESS_TOKEN=<~/Library/Application Support/office-raccoon/agent/config/auth.json 的 access_token>
+#
+# 路由名必须用 -gw 后缀：插件的 registry 对 `loomy` / `raccoon` 两个 provider 名
+# 声明独占（src/core/registry.ts 的 claimedProviders），同名会被先到的注册者占住。
+#
+# 与插件（dsh-connect-desktop）的差别：这份配置不带目录刷新、积分/倍率、多账号池、
+# 登录态过期自动重读；令牌换了要自己改 .env 然后重启。
+#
+# 档位映射（`reasoningEfforts`）写的是 pi-ai 的键、上游的线值：
+#   键 ∈ off|minimal|low|medium|high|xhigh|max（`off` 是 pi-ai 的关闭档，
+#   不是上游的 `none`）；线值必须是上游认得的 spelling（Loomy 的
+#   `none|low|medium|high|xhigh`，见 src/vendors/loomy/catalog.ts 的 KNOWN_EFFORTS）。
+#   写成 `{none: none, ...}` 会被 pi-ai 以「offers no level beyond off」拒载；
+#   `off` 写错 spelling 则会在服务端 400。对照物见 src/vendors/loomy/provider.ts
+#   的 thinkingLevelMapFor()。
+
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      loomy-gw:
+        displayName: Loomy（网关直连）
+        api: openai-completions
+        baseURL: https://loomyad.xunfei.cn/api/v1
+        apiKeyEnv: LOOMY_SESSION
+        # 对话端点只认 `Authorization: Bearer <session>`（pi-ai 由 apiKey 自动加）。
+        # 下面两个头客户端一直发，服务端不校验，留着更接近官方流量。
+        headers:
+          loomy-version: "0.9.39"
+          invokeorigin: user
+        compat:
+          supportsStore: false
+          supportsDeveloperRole: false
+          supportsReasoningEffort: true
+          supportsUsageInStreaming: true
+          supportsFinishReason: true
+          maxTokensField: max_tokens
+          thinkingFormat: openai
+        models:
+          - id: spark-x2.6
+            name: Spark X2.6
+            contextWindow: 1048576
+            maxTokens: 131072
+            input: [text]
+            reasoningEfforts: {off: none, low: low, medium: medium, high: high, xhigh: xhigh}
+          - id: DeepSeek-V4.1-Flash
+            name: DeepSeek V4.1 Flash
+            contextWindow: 1048576
+            maxTokens: 384000
+            input: [text, image]
+            reasoningEfforts: {off: none, low: low, medium: medium, high: high, xhigh: xhigh}
+          - id: deepseek-v4.1-flash-1017
+            name: DeepSeek V4.1 Flash 1017
+            contextWindow: 1048576
+            maxTokens: 384000
+            input: [text, image]
+            reasoningEfforts: {off: none, low: low, medium: medium, high: high, xhigh: xhigh}
+          - id: Hy4-Flash
+            name: Hy4 Flash
+            contextWindow: 1000000
+            maxTokens: 64000
+            input: [text, image]
+            reasoningEfforts: {off: none, low: low, medium: medium, high: high, xhigh: xhigh}
+          - id: GLM-5.3-Flash
+            name: GLM 5.3 Flash
+            contextWindow: 1048576
+            maxTokens: 131072
+            input: [text, image]
+            reasoningEfforts: {off: none, low: low, medium: medium, high: high, xhigh: xhigh}
+          - id: qwen3.8-flash
+            name: Qwen 3.8 Flash
+            contextWindow: 1000000
+            maxTokens: 131072
+            input: [text, image]
+            reasoningEfforts: {off: none, low: low, medium: medium, high: high, xhigh: xhigh}
+
+      raccoon-gw:
+        displayName: 小浣熊（网关直连）
+        api: openai-completions
+        baseURL: https://xiaohuanxiong.com/api/web/llm/v2
+        apiKeyEnv: RACCOON_ACCESS_TOKEN
+        # 这些头是官方桌面端的「风控画像」，缺了等于自报非官方客户端（含 403 风险）。
+        # X-Client-Device-ID 逐账号、且要稳定：把下面的占位 UUID 换成自己的一个固定值。
+        # （patch 方言不做 ${ENV} 插值，这里必须是字面量；要动态就写 !!js 表达式。）
+        headers:
+          X-Client-Platform: desktop-macos
+          X-Client-Name: raccoon-work
+          X-Client-Page: background
+          X-Client-Version: "1.2.0"
+          X-Client-Device-ID: 3f1c9a52-8e47-4b6a-9d21-7c5e0f4ab812
+          Origin: https://xiaohuanxiong.com
+          Referer: https://xiaohuanxiong.com/
+          Accept-Language: zh-CN,zh;q=0.9,en;q=0.8
+          Sec-Fetch-Site: same-origin
+          Sec-Fetch-Mode: cors
+          Sec-Fetch-Dest: empty
+        compat:
+          supportsStore: false
+          supportsDeveloperRole: false
+          supportsReasoningEffort: false
+          supportsUsageInStreaming: true
+          supportsFinishReason: true
+          maxTokensField: max_tokens
+          thinkingFormat: openai
+        models:
+          - {id: sn-sensenova-6-8-flash, name: SenseNova-6.8-Flash, contextWindow: 256000, maxTokens: 63999, input: [text, image], reasoningEfforts: false}
+          - {id: sn-sensenova-6-8-flash-lite, name: SenseNova-6.8-Flash-Lite, contextWindow: 256000, maxTokens: 63999, input: [text, image], reasoningEfforts: false}
+          - {id: sn-qwen4-max, name: Qwen4-Max, contextWindow: 1000000, maxTokens: 100000, input: [text, image], reasoningEfforts: false}
+          - {id: sn-glm-5-3, name: GLM-5.3, contextWindow: 1000000, maxTokens: 100000, input: [text], reasoningEfforts: false}
+          - {id: sn-kimi-k3-1-pro, name: Kimi-K3.1-Pro, contextWindow: 1000000, maxTokens: 100000, input: [text, image], reasoningEfforts: false}
+          - {id: sn-glm-5-3-flash, name: GLM-5.3-Flash, contextWindow: 1000000, maxTokens: 100000, input: [text, image], reasoningEfforts: false}
+          - {id: sn-deepseek-v4-1-flash-1017, name: DeepSeek-V4.1-Flash-1017, contextWindow: 1000000, maxTokens: 100000, input: [text, image], reasoningEfforts: false}
