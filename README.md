@@ -133,6 +133,13 @@ Loomy · 40,500 积分
 **模型选择器里没有 Loomy？**
 说明还没登录。打开 Loomy 桌面端登录一次，然后到设置卡片点 **重新检测**。
 
+**Windows 上客户端明明登录了，卡片却一直「未登录」？**
+Windows 版 Loomy 不写 `auth-session.json`——它把登录态放在 Electron 的本地存储里
+（`%APPDATA%\Loomy\Local Storage\leveldb`，键名 `loomy-auth-session`）。插件会先找 JSON 文件，
+都找不到时再去读这个本地存储，从 0.3.2 起这条路径是支持的。如果仍然读不到：在 Loomy 客户端里
+**重新登录一次**（会重写本地存储），回来点 **重新检测**；或者干脆在卡片里用手机号验证码直接登录。
+装在非常规目录时，也可以把客户端的 `auth-session.json` 路径写进 `LOOMY_AUTH_SESSION_FILE`。
+
 **卡片提示「这家客户端还没有注册进模型选择器——原因见下」？**
 这不是登录问题：登录态是好的，是插件向模型选择器注册分组的那一步被拒了
 （常见原因：provider 名字被另一个插件占用，或注册瞬间赶上热重载竞态）。
@@ -141,7 +148,7 @@ Loomy · 40,500 积分
 没有用——它只重读登录态。
 
 **提示「没有找到可用的 Loomy 应用配置」？**
-这台电脑没装 Loomy 桌面端，或者装的位置不常见。装上之后点 **重新检测**。
+这台电脑没装 Loomy 桌面端，或者装的位置不常见——Windows 会查 `%LOCALAPPDATA%\Programs\Loomy\resources` 和 `%ProgramFiles%\Loomy\resources`，便携版、装在其它盘（比如 `D:\Apps\Loomy`）则查不到。装上之后点 **重新检测**；装在自定义目录时，把那个 `resources\.env.prod` 的完整路径写进环境变量 `LOOMY_APP_ENV_FILE` 再重启 DSH。
 
 **提示「登录态已失效」？**
 在 Loomy 桌面端重新登录一次，然后到设置卡片点 **重新检测**。

@@ -54,6 +54,13 @@ export interface AuthCandidate {
   path: string
   /** `env` when `LOOMY_AUTH_SESSION_FILE` supplied it; `plugin` for the plugin's own store. */
   origin: 'env' | 'default' | 'plugin'
+  /**
+   * What kind of source `path` points at. Defaults to a plain JSON file; the
+   * Windows build of the desktop client keeps its sign-in inside Chromium's
+   * Local Storage instead, which is a LevelDB **directory** (see
+   * `vendors/loomy/local-storage.ts`).
+   */
+  kind?: 'file' | 'local-storage'
 }
 
 /**
@@ -114,6 +121,24 @@ export function authSessionCandidates(
       { path: join(localAppData, 'loomy', 'auth-session.json'), origin: 'default' },
       { path: join(localAppData, 'Loomy', 'auth-session.json'), origin: 'default' },
     )
+    // The Windows build (Loomy.exe 0.9.39) writes **no** `auth-session.json` at
+    // all: the renderer stores the same session in Chromium's Local Storage, so
+    // the LevelDB directory is the only place a signed-in client leaves a trace.
+    // Verified on a real Windows install; see docs/loomy-upstream.md §1.1.
+    for (const product of ['loomy', 'Loomy']) {
+      candidates.push(
+        {
+          path: join(appData, product, 'Local Storage', 'leveldb'),
+          origin: 'default',
+          kind: 'local-storage',
+        },
+        {
+          path: join(localAppData, product, 'Local Storage', 'leveldb'),
+          origin: 'default',
+          kind: 'local-storage',
+        },
+      )
+    }
   } else {
     const configHome = xdg !== undefined && xdg.trim().length > 0 ? xdg : join(home, '.config')
     candidates.push(

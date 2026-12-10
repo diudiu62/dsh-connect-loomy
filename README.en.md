@@ -164,9 +164,20 @@ Restart DSH (not just the browser). If it still is not there, check step 2 with
 That client is not signed in yet (Raccoon also needs its client installed). Sign in, then press
 **Re-check** in the card.
 
+**Windows: the desktop client is signed in, but the card says "not signed in"?**
+On Windows the Loomy client writes no `auth-session.json` at all — it keeps the same session in
+Electron's local storage (`%APPDATA%\Loomy\Local Storage\leveldb`, key `loomy-auth-session`). The
+plugin tries the JSON files first and falls back to that database (supported since 0.3.2). If it still
+reads nothing, sign in to the Loomy client **once more** (that rewrites the store) and press
+**Re-check**; or sign in with the SMS code straight from the card. For an unusual install location you
+can also point `LOOMY_AUTH_SESSION_FILE` at the client's `auth-session.json`.
+
 **"No usable … app configuration"?**
-The desktop app is not installed on this machine (or lives somewhere unusual). Install it, then
-press **Re-check**.
+The desktop app is not installed on this machine (or lives somewhere unusual). On Windows the
+plugin looks in `%LOCALAPPDATA%\Programs\Loomy\resources` and `%ProgramFiles%\Loomy\resources`,
+so portable builds or an install on another drive are not found. Install it, then press
+**Re-check**; for a custom location, point `LOOMY_APP_ENV_FILE` at that `resources\.env.prod`
+and restart DSH.
 
 **"Sign-in has expired"?**
 Sign in through the desktop app again, then press **Re-check**. The plugin never refreshes tokens

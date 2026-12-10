@@ -20,7 +20,7 @@
 
 import { constants, createDecipheriv, createHash, createHmac, publicEncrypt, randomUUID, scryptSync } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { isRecord, safeErrorMessage } from '../../shared/text.js'
 
@@ -62,13 +62,63 @@ const IV_LEN = 12
 const TAG_LEN = 16
 const KEY_LEN = 32
 
-/** App-bundle config candidates, in precedence order (macOS first). */
-export function loomyAppEnvCandidates(): string[] {
-  const home = homedir()
-  return [
-    '/Applications/Loomy.app/Contents/Resources/.env.prod',
-    join(home, 'Applications', 'Loomy.app', 'Contents', 'Resources', '.env.prod'),
-  ]
+/** 环境变量：排他地指定 Loomy 的 `.env.prod`（测试与非常规安装用）。 */
+export const LOOMY_APP_ENV_FILE_ENV = 'LOOMY_APP_ENV_FILE'
+
+/**
+ * App-bundle config candidates, in precedence order.
+ *
+ * `LOOMY_APP_ENV_FILE` 是**排他替换**：设了它就只看这一个文件，跟
+ * `LOOMY_AUTH_SESSION_FILE` 对登录态的语义一致（测试因此不会读到真实客户端的凭据）。
+ *
+ * 各平台的布局不同，这里按 Electron 的打包约定列候选：
+ *
+ * - macOS：`.app/Contents/Resources/.env.prod`（唯一实测过的位置）；
+ * - Windows：electron-builder 的 NSIS 安装把应用放 `%LOCALAPPDATA%\Programs\<name>`，
+ *   也兼容 `%LOCALAPPDATA%\<name>` 与 per-machine 的 `%ProgramFiles%\<name>`；
+ *   产品名在 `loomy` / `Loomy` 之间不固定，两种都试；
+ * - Linux：`/opt/<name>` 与用户目录下的同名布局。
+ *
+ * 装在别处（便携版、自定义目录）时用 `LOOMY_APP_ENV_FILE` 指过去，不需要改代码。
+ */
+export function loomyAppEnvCandidates(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir(),
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const override = env[LOOMY_APP_ENV_FILE_ENV]
+  if (typeof override === 'string' && override.trim().length > 0) return [resolve(override.trim())]
+  if (platform === 'darwin') {
+    return [
+      '/Applications/Loomy.app/Contents/Resources/.env.prod',
+      join(home, 'Applications', 'Loomy.app', 'Contents', 'Resources', '.env.prod'),
+    ]
+  }
+  if (platform === 'win32') {
+    const localAppData = env['LOCALAPPDATA'] ?? join(home, 'AppData', 'Local')
+    const programFiles = env['ProgramFiles'] ?? env['PROGRAMFILES']
+    const candidates = [
+      join(localAppData, 'Programs', 'loomy', 'resources', '.env.prod'),
+      join(localAppData, 'Programs', 'Loomy', 'resources', '.env.prod'),
+      join(localAppData, 'loomy', 'resources', '.env.prod'),
+      join(localAppData, 'Loomy', 'resources', '.env.prod'),
+    ]
+    if (typeof programFiles === 'string' && programFiles.trim().length > 0) {
+      candidates.push(
+        join(programFiles.trim(), 'loomy', 'resources', '.env.prod'),
+        join(programFiles.trim(), 'Loomy', 'resources', '.env.prod'),
+      )
+    }
+    return candidates
+  }
+  if (platform === 'linux') {
+    return [
+      '/opt/loomy/resources/.env.prod',
+      '/opt/Loomy/resources/.env.prod',
+      join(home, '.local', 'share', 'loomy', 'resources', '.env.prod'),
+    ]
+  }
+  return []
 }
 
 function parseDotenv(text: string): Record<string, string> {
@@ -107,35 +157,48 @@ export function configFromEnv(env: Record<string, string>): XfyunConfig | undefi
   return { baseURL, accessKeyId, accessKeySecret, appId }
 }
 
-let cachedConfig: ResolvedXfyunConfig | undefined
+/** 解析参数的注入点：测试与非常规安装用，运行时全部取默认值。 */
+export interface ResolveXfyunConfigOptions {
+  env?: NodeJS.ProcessEnv
+  home?: string
+  platform?: NodeJS.Platform
+}
+
+let cachedConfig: { key: string; value: ResolvedXfyunConfig } | undefined
 
 /**
  * Resolve the app's account credentials.
  *
  * A *missing* result is cached (re-probing every card render would reread the
  * app bundle for nothing); a *corrupt* payload is not, so reinstalling the app
- * is picked up on the next attempt.
+ * is picked up on the next attempt. The cache is keyed by the candidate list, so
+ * an injected `LOOMY_APP_ENV_FILE` / platform never reuses another machine's hit.
  */
-export function resolveXfyunConfig(): ResolvedXfyunConfig {
-  if (cachedConfig !== undefined) return cachedConfig
-  for (const path of loomyAppEnvCandidates()) {
+export function resolveXfyunConfig(options: ResolveXfyunConfigOptions = {}): ResolvedXfyunConfig {
+  const candidates = loomyAppEnvCandidates(options.env, options.home, options.platform)
+  const key = candidates.join('|')
+  if (cachedConfig !== undefined && cachedConfig.key === key) return cachedConfig.value
+  let resolved: ResolvedXfyunConfig | undefined
+  for (const path of candidates) {
     if (!existsSync(path)) continue
     try {
       const env = decryptLoomyEnv(readFileSync(path, 'utf8'))
       const config = configFromEnv(env)
       if (config === undefined) continue
-      cachedConfig = { kind: 'ok', config, sourcePath: path }
-      return cachedConfig
+      resolved = { kind: 'ok', config, sourcePath: path }
+      break
     } catch {
       continue
     }
   }
-  cachedConfig = {
+  const value: ResolvedXfyunConfig = resolved ?? {
     kind: 'missing',
     problem:
-      '没有找到可用的 Loomy 应用配置（需要本机安装 Loomy 桌面端）。安装后点「重新检测」即可，无需重启 DSH。',
+      '没有找到可用的 Loomy 应用配置（需要本机安装 Loomy 桌面端）。安装后点「重新检测」即可，无需重启 DSH。' +
+      '装在别处时，把 Loomy 的 resources/.env.prod 路径写进环境变量 LOOMY_APP_ENV_FILE。',
   }
-  return cachedConfig
+  cachedConfig = { key, value }
+  return value
 }
 
 /** Forget the cached config (tests; or after the app is reinstalled). */
