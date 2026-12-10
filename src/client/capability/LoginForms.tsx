@@ -95,7 +95,14 @@ export function LoginForms({ t, vendorId, csrf, methods, authState, onChanged }:
   if (!sms && !password) return null
 
   const signedIn = authState.kind === 'ready' && authState.value.pluginLoggedIn
-  if (signedIn) {
+  /*
+   * 单会话时代：插件里已经有一份登录态时，再登一次会覆盖它，所以只给「退出」。
+   * 多账号模式（`multiAccount`）下每次登录都是**追加**一个账号，没有可覆盖的东西；
+   * 继续藏表单，用户就只能先点一次毫无意义的「退出」才能加第二个号——那正是
+   * 这条修复要干掉的坑。
+   */
+  const multiAccount = authState.kind === 'ready' && authState.value.multiAccount === true
+  if (signedIn && !multiAccount) {
     return (
       <div className="dcss-login" data-dcss-cap="login">
         <Notice tone="ok">{t('login.pluginActive')}</Notice>
@@ -193,6 +200,16 @@ export function LoginForms({ t, vendorId, csrf, methods, authState, onChanged }:
 
   return (
     <div className="dcss-login" data-dcss-cap="login">
+      {signedIn && multiAccount ? (
+        // 多账号：当前这份兼容登录态只是"其中一个身份"，说清楚它是什么、退出会
+        // 影响什么，然后把表单照常给出来。
+        <div className="dcss-login-row">
+          <span className="dcss-muted">{t('login.pluginActive')}</span>
+          <CardButton onClick={() => void logout()} disabled={busy !== null || csrf === null}>
+            {busy === 'logout' ? t('login.loggingOut') : t('login.logout')}
+          </CardButton>
+        </div>
+      ) : null}
       <p className="dcss-muted">{t('login.intro')}</p>
       {sms && password ? (
         <div className="dcss-toolbar" role="radiogroup" aria-label={t('login.title')}>

@@ -147,6 +147,58 @@ test('the SMS login sends the phone, then the code, to the vendor routes', async
   assert.equal(login.body.method, 'sms-code')
 })
 
+/**
+ * 已经在插件里登录过一次之后，还能不能**直接**加第二个号。
+ *
+ * 单会话时代不能：再登一次会覆盖原来那份会话，所以表单会被换成「退出」。多账号
+ * 模式下每次登录都是追加，藏表单只会逼用户先点一次毫无意义的「退出」——这条
+ * 用例把两种模式的差别钉住。
+ */
+test('多账号模式下，已有插件登录态也照样显示验证码表单', async () => {
+  await resetDom()
+  const routes = defaultRoutes({
+    '/plugins/dsh-connect-desktop/status': { body: buildStatus({ capabilities: FULL }) },
+    '/plugins/dsh-connect-desktop/loomy/auth/state': {
+      body: { ok: true, pluginLoggedIn: true, multiAccount: true, effectiveSource: 'plugin', phone: '138****0000' },
+    },
+    '/plugins/dsh-connect-desktop/loomy/auth/send-code': {
+      body: { ok: true, phone: '139****0000', resendAfterMs: 60_000, expiresMs: 300_000 },
+    },
+  })
+
+  const calls = await withCard(routes, async ({ container }) => {
+    await click(button(container, t('accounts.add')))
+    // 表单必须在：这是"再加一个号"，不是"已经登好了"。
+    await type(container, t('login.phonePlaceholder'), '13900000000')
+    await click(button(container, t('login.sendCode')))
+  })
+
+  const send = calls.find((call) => call.url.endsWith('/auth/send-code'))
+  assert.ok(send !== undefined, '第二个账号的验证码必须能直接发出去')
+  assert.deepEqual(send.body, { phone: '13900000000' })
+})
+
+test('单会话供应商仍然把已有登录态换成立即退出', async () => {
+  await resetDom()
+  const routes = defaultRoutes({
+    '/plugins/dsh-connect-desktop/status': { body: buildStatus({ capabilities: FULL }) },
+    '/plugins/dsh-connect-desktop/loomy/auth/state': {
+      body: { ok: true, pluginLoggedIn: true, effectiveSource: 'plugin', phone: '138****0000' },
+    },
+  })
+
+  await withCard(routes, async ({ container }) => {
+    // 面板默认收起（这家可用时不会自动展开），先展开「新增账号」再断言。
+    await click(button(container, t('accounts.add')))
+    const logout = button(container, t('login.logout'))
+    assert.ok(logout !== undefined, '单会话下必须给「退出」')
+    const phone = [...container.querySelectorAll('input')].find(
+      (element) => element.getAttribute('aria-label') === t('login.phone'),
+    )
+    assert.equal(phone, undefined, '单会话下不能再给一个会覆盖原会话的表单')
+  })
+})
+
 test('renaming an account posts the id and the new label', async () => {
   await resetDom()
   const routes = defaultRoutes({
